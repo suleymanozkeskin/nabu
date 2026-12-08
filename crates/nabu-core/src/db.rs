@@ -8,7 +8,9 @@ use crate::{
     chmod, payload_for_raw_pointer, search_document_for_event, set_if_exists, CanonicalType, Error,
     Result, SQLITE_SCHEMA,
 };
+use fs2::FileExt;
 use rusqlite::{Connection, OptionalExtension, Transaction};
+use std::fs::{File, OpenOptions};
 use std::path::Path;
 use std::str::FromStr;
 
@@ -123,7 +125,46 @@ fn is_sqlite_busy(error: &rusqlite::Error) -> bool {
     )
 }
 
+/// File next to `harness.db` whose exclusive lock serializes
+/// [`initialize_database`] across processes.
+const INIT_LOCK_FILE_NAME: &str = ".init.lock";
+
+/// Create or upgrade the schema of the database at `path`.
+///
+/// Holds an exclusive lock on [`INIT_LOCK_FILE_NAME`] for the whole run, so
+/// processes that start on the same home at once (a Codex `Stop` hook starts
+/// `index --once` and a rollout import together) run it one after another.
+/// Without the lock their schema and migration writes interleave, and SQLite
+/// answers one of them with an immediate `database is locked` instead of
+/// waiting. Callers run it before they open any other connection to the
+/// database, so the file lock cannot wait on a SQLite lock of the same process.
 pub(crate) fn initialize_database(path: &Path) -> Result<()> {
+    let _init_lock = lock_initialization(path)?;
+    initialize_database_locked(path)
+}
+
+/// Open the init lock file next to `db_path` and wait for its exclusive lock.
+/// The lock is released when the returned file drops.
+fn lock_initialization(db_path: &Path) -> Result<File> {
+    let lock_path = db_path.with_file_name(INIT_LOCK_FILE_NAME);
+    let io_error = |source| Error::Io {
+        path: lock_path.clone(),
+        source,
+    };
+    let lock_file = OpenOptions::new()
+        .create(true)
+        // Lock sentinel: content is never written, so do not truncate.
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(io_error)?;
+    chmod(&lock_path, 0o600)?;
+    lock_file.lock_exclusive().map_err(io_error)?;
+    Ok(lock_file)
+}
+
+fn initialize_database_locked(path: &Path) -> Result<()> {
     register_semantic_extension_if_enabled();
     let mut conn = Connection::open(path).map_err(|source| Error::Sqlite {
         path: path.to_path_buf(),
@@ -1587,6 +1628,31 @@ mod tests {
 
     /// Sibling tables in their post-memory, pre-pi shape: tool-constrained
     /// CHECKs without pi, plus the bookkeeping tables the open path touches.
+    /// Rounds of concurrent first initialization; before the init lock, most
+    /// rounds of four threads ended in `database is locked`.
+    const CONCURRENT_INIT_ROUNDS: usize = 20;
+    const CONCURRENT_INIT_THREADS: usize = 4;
+
+    #[test]
+    fn concurrent_first_initialization_of_one_database_succeeds() {
+        for _ in 0..CONCURRENT_INIT_ROUNDS {
+            let temp = tempdir().unwrap();
+            let db_path = temp.path().join("harness.db");
+            let results: Vec<Result<()>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..CONCURRENT_INIT_THREADS)
+                    .map(|_| scope.spawn(|| initialize_database(&db_path)))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().unwrap())
+                    .collect()
+            });
+            for result in results {
+                result.unwrap();
+            }
+        }
+    }
+
     fn legacy_sibling_tables() -> &'static str {
         r#"
 CREATE TABLE sessions (
