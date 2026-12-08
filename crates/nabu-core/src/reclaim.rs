@@ -3,7 +3,9 @@
 //! The index is derived state. Reclaim removes only derived data the installed
 //! build does not read, then rewrites the database file with `VACUUM`.
 
-use crate::{chmod, init_home, open_index, table_exists, Error, Result};
+#[cfg(not(feature = "semantic"))]
+use crate::table_exists;
+use crate::{chmod, init_home, open_index, Error, Result};
 use fs2::FileExt;
 use rusqlite::Connection;
 use serde::Serialize;

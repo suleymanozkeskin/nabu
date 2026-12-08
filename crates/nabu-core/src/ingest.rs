@@ -577,14 +577,10 @@ pub(crate) fn load_full_dedupe_sidecar_events(
         return Ok(None);
     };
     let mut events = HashMap::new();
-    for bucket in 0..DEDUPE_BUCKET_COUNT {
-        if !load_dedupe_bucket(
-            sidecar,
-            bucket,
-            meta.bucket_lengths[bucket],
-            None,
-            &mut events,
-        )? {
+    // read_dedupe_sidecar_meta rejects a meta whose bucket_lengths does not
+    // have DEDUPE_BUCKET_COUNT entries, so this visits every bucket once.
+    for (bucket, bucket_length) in meta.bucket_lengths.iter().copied().enumerate() {
+        if !load_dedupe_bucket(sidecar, bucket, bucket_length, None, &mut events)? {
             return Ok(None);
         }
     }
