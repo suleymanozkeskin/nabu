@@ -19,8 +19,8 @@ use crate::mcp_config::{mcp_apply_all, mcp_validate_all};
 use crate::progress::ProgressEmitter;
 use crate::render::{
     cli_exit_code, doctor_json_data, json_error, json_success, print_config_change,
-    print_purge_all_preview, print_purge_all_result, print_search_page, print_session_page,
-    print_tool_doctor_human,
+    print_purge_all_preview, print_purge_all_result, print_reclaim_report, print_search_page,
+    print_session_page, print_tool_doctor_human,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use nabu_adapters::{
@@ -33,10 +33,10 @@ use nabu_core::{
     export_session_jsonl_with_options, export_session_markdown_with_options, get_memory,
     index_once_single_flight, index_once_with_options_and_progress, ingest_file,
     ingest_hook_events, init_home, list_memories, list_sessions, malformed_native_payload,
-    prune_embedding_cache, purge_all, purge_before, purge_session, reconcile_codex_rollout,
-    redact_export_text, resolve_home, search_history_page, sync_memory, CodexRollout,
-    CodexRolloutClaim, CodexRolloutReconcile, Error, IndexOptions, PurgeAllOptions, SearchMode,
-    SearchOptions, SessionOptions, SingleFlightOutcome, Source, Tool,
+    prune_embedding_cache, purge_all, purge_before, purge_session, reclaim_index,
+    reconcile_codex_rollout, redact_export_text, resolve_home, search_history_page, sync_memory,
+    CodexRollout, CodexRolloutClaim, CodexRolloutReconcile, Error, IndexOptions, PurgeAllOptions,
+    SearchMode, SearchOptions, SessionOptions, SingleFlightOutcome, Source, Tool,
 };
 #[cfg(test)]
 use nabu_core::{index_once, ingest_hook_event};
@@ -240,6 +240,13 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Rewrite index/harness.db without its free pages and drop vector
+    /// staging rows an installed non-semantic build never reads. Holds the
+    /// index lock; needs free disk space of twice the live database size.
+    Reclaim {
+        #[arg(long)]
+        json: bool,
+    },
     Mcp {
         #[command(subcommand)]
         command: McpCommand,
@@ -258,7 +265,7 @@ impl Command {
                 MemoryCommand::Show { format, .. } => *format == OutputFormat::Json,
                 MemoryCommand::Sync { .. } => false,
             },
-            Command::Doctor { json, .. } => *json,
+            Command::Doctor { json, .. } | Command::Reclaim { json } => *json,
             Command::Mcp {
                 command: McpCommand::Validate { json, .. },
             } => *json,
@@ -1081,6 +1088,18 @@ fn run(cli: Cli) -> nabu_core::Result<()> {
                     }
                 };
                 println!("{}", serde_json::to_string_pretty(&report)?);
+                // stderr keeps stdout a single JSON document.
+                eprintln!("{PURGE_RECLAIM_HINT}");
+            }
+        }
+        Command::Reclaim { json: as_json } => {
+            let report = reclaim_index(&home)?;
+            match as_json {
+                true => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json_success(serde_json::to_value(report)?))?
+                ),
+                false => print_reclaim_report(&report),
             }
         }
         Command::Doctor {
@@ -1112,6 +1131,10 @@ fn run(cli: Cli) -> nabu_core::Result<()> {
 
     Ok(())
 }
+
+/// Printed after a successful `purge --session` or `purge --before`: purge
+/// frees pages inside the database file but does not shrink the file.
+const PURGE_RECLAIM_HINT: &str = "Run nabu reclaim to return the freed space to the disk.";
 
 fn run_mcp_command(home: &Path, command: McpCommand) -> nabu_core::Result<()> {
     match command {

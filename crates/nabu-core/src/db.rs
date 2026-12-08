@@ -2,12 +2,15 @@
 //! opening, FTS (re)build, and the single process-global sqlite-vec extension
 //! registration (hard constraint: registered in exactly one place).
 
+use crate::document::MAX_STORED_PATH_BYTES;
 use crate::provenance::extract_refs;
 use crate::{
     chmod, payload_for_raw_pointer, search_document_for_event, set_if_exists, CanonicalType, Error,
     Result, SQLITE_SCHEMA,
 };
-use rusqlite::{Connection, OptionalExtension};
+use fs2::FileExt;
+use rusqlite::{Connection, OptionalExtension, Transaction};
+use std::fs::{File, OpenOptions};
 use std::path::Path;
 use std::str::FromStr;
 
@@ -122,7 +125,46 @@ fn is_sqlite_busy(error: &rusqlite::Error) -> bool {
     )
 }
 
+/// File next to `harness.db` whose exclusive lock serializes
+/// [`initialize_database`] across processes.
+const INIT_LOCK_FILE_NAME: &str = ".init.lock";
+
+/// Create or upgrade the schema of the database at `path`.
+///
+/// Holds an exclusive lock on [`INIT_LOCK_FILE_NAME`] for the whole run, so
+/// processes that start on the same home at once (a Codex `Stop` hook starts
+/// `index --once` and a rollout import together) run it one after another.
+/// Without the lock their schema and migration writes interleave, and SQLite
+/// answers one of them with an immediate `database is locked` instead of
+/// waiting. Callers run it before they open any other connection to the
+/// database, so the file lock cannot wait on a SQLite lock of the same process.
 pub(crate) fn initialize_database(path: &Path) -> Result<()> {
+    let _init_lock = lock_initialization(path)?;
+    initialize_database_locked(path)
+}
+
+/// Open the init lock file next to `db_path` and wait for its exclusive lock.
+/// The lock is released when the returned file drops.
+fn lock_initialization(db_path: &Path) -> Result<File> {
+    let lock_path = db_path.with_file_name(INIT_LOCK_FILE_NAME);
+    let io_error = |source| Error::Io {
+        path: lock_path.clone(),
+        source,
+    };
+    let lock_file = OpenOptions::new()
+        .create(true)
+        // Lock sentinel: content is never written, so do not truncate.
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(io_error)?;
+    chmod(&lock_path, 0o600)?;
+    lock_file.lock_exclusive().map_err(io_error)?;
+    Ok(lock_file)
+}
+
+fn initialize_database_locked(path: &Path) -> Result<()> {
     register_semantic_extension_if_enabled();
     let mut conn = Connection::open(path).map_err(|source| Error::Sqlite {
         path: path.to_path_buf(),
@@ -144,6 +186,9 @@ pub(crate) fn initialize_database(path: &Path) -> Result<()> {
     ensure_events_fts_schema(&mut conn, path)?;
     ensure_all_schema_indexes(&conn, path)?;
     ensure_event_refs_schema(&mut conn, path)?;
+    ensure_user_only_message_text_schema(&mut conn, path)?;
+    ensure_bounded_file_paths(&mut conn, path)?;
+    ensure_commit_refs_without_uuid_parts(&mut conn, path)?;
     ensure_memories_schema(&conn, path)?;
     ensure_semantic_vector_schema(&conn, path)?;
     conn.execute_batch(
@@ -204,6 +249,9 @@ fn try_open_index(path: &Path) -> Result<Connection> {
     ensure_events_fts_schema(&mut conn, path)?;
     ensure_all_schema_indexes(&conn, path)?;
     ensure_event_refs_schema(&mut conn, path)?;
+    ensure_user_only_message_text_schema(&mut conn, path)?;
+    ensure_bounded_file_paths(&mut conn, path)?;
+    ensure_commit_refs_without_uuid_parts(&mut conn, path)?;
     ensure_memories_schema(&conn, path)?;
     Ok(conn)
 }
@@ -866,6 +914,198 @@ fn rebuild_events_with_unclassified(conn: &mut Connection, path: &Path) -> Resul
     }
 }
 
+/// Marker of the pre-migration-5 `messages` definition, where every row
+/// stores its text.
+const OLD_MESSAGES_TEXT_TOKEN: &str = "text TEXT NOT NULL";
+
+/// The `messages` definition of migration 5, created under a temporary name.
+/// Equal to the `messages` definition in `schema.sql`.
+const MESSAGES_USER_ONLY_TEXT_DDL: &str = r#"
+CREATE TABLE messages_rebuilt (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  event_id INTEGER NOT NULL UNIQUE,
+  tool TEXT NOT NULL CHECK (tool IN ('codex', 'claude', 'opencode', 'pi')),
+  session_id TEXT NOT NULL,
+  role TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'system', 'tool')),
+  text TEXT,
+  is_delta INTEGER NOT NULL DEFAULT 0 CHECK (is_delta IN (0, 1)),
+  sequence INTEGER,
+  CHECK ((role = 'user') = (text IS NOT NULL)),
+  FOREIGN KEY (event_id) REFERENCES events(id) ON DELETE CASCADE
+);
+"#;
+
+const COPY_MESSAGES_USER_ONLY_TEXT: &str = "
+INSERT INTO messages_rebuilt (id, event_id, tool, session_id, role, text, is_delta, sequence)
+SELECT id, event_id, tool, session_id, role,
+       CASE WHEN role = 'user' THEN text END,
+       is_delta, sequence
+FROM messages;
+DROP TABLE messages;
+ALTER TABLE messages_rebuilt RENAME TO messages;";
+
+const RECORD_USER_ONLY_MESSAGE_TEXT: &str =
+    "INSERT INTO schema_migrations(version, name, applied_at)
+     VALUES (5, 'user_only_message_text', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'));";
+
+const RECORD_BOUNDED_FILE_PATHS: &str = "INSERT INTO schema_migrations(version, name, applied_at)
+     VALUES (6, 'bounded_file_paths', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'));";
+
+const RECORD_COMMIT_REFS_WITHOUT_UUID_PARTS: &str =
+    "INSERT INTO schema_migrations(version, name, applied_at)
+     VALUES (7, 'commit_refs_without_uuid_parts', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'));";
+
+const BOUNDED_FILE_PATHS_VERSION: i64 = 6;
+const COMMIT_REFS_WITHOUT_UUID_PARTS_VERSION: i64 = 7;
+
+/// SQL form of `!is_storable_path`; `?1` is `MAX_STORED_PATH_BYTES`.
+const UNSTORABLE_FILE_PATH_PREDICATE: &str =
+    "instr(path, char(10)) > 0 OR instr(path, char(13)) > 0 OR length(CAST(path AS BLOB)) > ?1";
+
+fn sqlite_error(path: &Path) -> impl Fn(rusqlite::Error) -> Error + '_ {
+    move |source| Error::Sqlite {
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
+/// Stored SQL of the `messages` table.
+fn messages_table_sql(conn: &Connection, path: &Path) -> Result<String> {
+    conn.query_row(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'messages'",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(sqlite_error(path))
+}
+
+/// Whether `schema_migrations` records `version`.
+fn migration_applied(conn: &Connection, path: &Path, version: i64) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = ?1)",
+        [version],
+        |row| row.get(0),
+    )
+    .map_err(sqlite_error(path))
+}
+
+/// Migration 5: rebuild `messages` so only user rows keep `text`.
+///
+/// No-op when there is no `messages` table (a partial legacy store) or its
+/// stored SQL lacks [`OLD_MESSAGES_TEXT_TOKEN`] (fresh database or already
+/// migrated). Otherwise one immediate transaction
+/// re-reads the SQL (a concurrent opener may have migrated), copies every row
+/// with its `id`, stores NULL text for non-user roles, and recreates the
+/// `messages` index. Foreign keys stay on: `messages` is a child table only.
+/// Needs free disk space about the size of the `messages` table. On an error
+/// the transaction rolls back and `messages` is unchanged.
+fn ensure_user_only_message_text_schema(conn: &mut Connection, path: &Path) -> Result<()> {
+    if !table_exists(conn, path, "messages")? {
+        return Ok(());
+    }
+    if !messages_table_sql(conn, path)?.contains(OLD_MESSAGES_TEXT_TOKEN) {
+        return Ok(());
+    }
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(sqlite_error(path))?;
+    if !messages_table_sql(&tx, path)?.contains(OLD_MESSAGES_TEXT_TOKEN) {
+        return Ok(());
+    }
+    tx.execute_batch(&format!(
+        "{MESSAGES_USER_ONLY_TEXT_DDL}{COPY_MESSAGES_USER_ONLY_TEXT}"
+    ))
+    .map_err(sqlite_error(path))?;
+    // DROP TABLE destroyed the messages index; recreate the full set.
+    ensure_all_schema_indexes(&tx, path)?;
+    tx.execute_batch(RECORD_USER_ONLY_MESSAGE_TEXT)
+        .map_err(sqlite_error(path))?;
+    tx.commit().map_err(sqlite_error(path))
+}
+
+/// Migration 6: delete `files` rows whose path is not storable (see
+/// `is_storable_path`) together with their `event_files` rows.
+///
+/// No-op when `schema_migrations` records version 6, or when `files` or
+/// `event_files` is missing (a partial legacy store; nothing is recorded).
+/// Foreign keys are off
+/// outside the transaction: with them on, each deleted `files` row scans
+/// `event_files`, which has no `file_id` index. They are always switched back
+/// on. On an error the transaction rolls back and no row is deleted.
+fn ensure_bounded_file_paths(conn: &mut Connection, path: &Path) -> Result<()> {
+    if migration_applied(conn, path, BOUNDED_FILE_PATHS_VERSION)? {
+        return Ok(());
+    }
+    if !table_exists(conn, path, "files")? || !table_exists(conn, path, "event_files")? {
+        return Ok(());
+    }
+    conn.execute_batch("PRAGMA foreign_keys = OFF;")
+        .map_err(sqlite_error(path))?;
+    let prune = delete_unstorable_file_paths(conn, path);
+    let foreign_keys = conn.execute_batch("PRAGMA foreign_keys = ON;");
+    match (prune, foreign_keys) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), _) => Err(error),
+        (Ok(()), Err(source)) => Err(Error::Sqlite {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+/// The transaction of migration 6. Re-checks the version inside the
+/// transaction. Requires foreign keys to be off.
+fn delete_unstorable_file_paths(conn: &mut Connection, path: &Path) -> Result<()> {
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(sqlite_error(path))?;
+    if migration_applied(&tx, path, BOUNDED_FILE_PATHS_VERSION)? {
+        return Ok(());
+    }
+    let max_bytes = i64::try_from(MAX_STORED_PATH_BYTES).expect("path bound fits in i64");
+    tx.execute(
+        &format!(
+            "DELETE FROM event_files WHERE file_id IN
+             (SELECT id FROM files WHERE {UNSTORABLE_FILE_PATH_PREDICATE})"
+        ),
+        [max_bytes],
+    )
+    .map_err(sqlite_error(path))?;
+    tx.execute(
+        &format!("DELETE FROM files WHERE {UNSTORABLE_FILE_PATH_PREDICATE}"),
+        [max_bytes],
+    )
+    .map_err(sqlite_error(path))?;
+    tx.execute_batch(RECORD_BOUNDED_FILE_PATHS)
+        .map_err(sqlite_error(path))?;
+    tx.commit().map_err(sqlite_error(path))
+}
+
+/// Migration 7: replace every `commit` row in `event_refs` with the rows the
+/// current extractor produces, which skips UUID parts.
+///
+/// No-op when `schema_migrations` records version 7. `pr` rows are kept. One
+/// immediate transaction re-checks the version, deletes the commit rows,
+/// re-extracts from `events.searchable_text`, and records the version. On an
+/// error the transaction rolls back and `event_refs` is unchanged.
+fn ensure_commit_refs_without_uuid_parts(conn: &mut Connection, path: &Path) -> Result<()> {
+    if migration_applied(conn, path, COMMIT_REFS_WITHOUT_UUID_PARTS_VERSION)? {
+        return Ok(());
+    }
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(sqlite_error(path))?;
+    if migration_applied(&tx, path, COMMIT_REFS_WITHOUT_UUID_PARTS_VERSION)? {
+        return Ok(());
+    }
+    tx.execute("DELETE FROM event_refs WHERE ref_kind = 'commit'", [])
+        .map_err(sqlite_error(path))?;
+    insert_refs_from_searchable_text(&tx, path)?;
+    tx.execute_batch(RECORD_COMMIT_REFS_WITHOUT_UUID_PARTS)
+        .map_err(sqlite_error(path))?;
+    tx.commit().map_err(sqlite_error(path))
+}
+
 const MEMORIES_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS memories (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1217,6 +1457,17 @@ fn backfill_event_refs(conn: &mut Connection, path: &Path) -> Result<()> {
         path: path.to_path_buf(),
         source,
     })?;
+    insert_refs_from_searchable_text(&tx, path)?;
+    tx.commit().map_err(|source| Error::Sqlite {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+/// Insert the refs `extract_refs` finds in every event's `searchable_text`
+/// into `event_refs`, ignoring rows that already exist. Runs inside the
+/// caller's transaction; it does not commit.
+fn insert_refs_from_searchable_text(tx: &Transaction, path: &Path) -> Result<()> {
     {
         let mut select = tx
             .prepare("SELECT id, searchable_text FROM events ORDER BY id")
@@ -1262,10 +1513,7 @@ fn backfill_event_refs(conn: &mut Connection, path: &Path) -> Result<()> {
             }
         }
     }
-    tx.commit().map_err(|source| Error::Sqlite {
-        path: path.to_path_buf(),
-        source,
-    })
+    Ok(())
 }
 
 fn rebuild_events_fts(conn: &Connection, path: &Path) -> Result<()> {
@@ -1380,6 +1628,31 @@ mod tests {
 
     /// Sibling tables in their post-memory, pre-pi shape: tool-constrained
     /// CHECKs without pi, plus the bookkeeping tables the open path touches.
+    /// Rounds of concurrent first initialization; before the init lock, most
+    /// rounds of four threads ended in `database is locked`.
+    const CONCURRENT_INIT_ROUNDS: usize = 20;
+    const CONCURRENT_INIT_THREADS: usize = 4;
+
+    #[test]
+    fn concurrent_first_initialization_of_one_database_succeeds() {
+        for _ in 0..CONCURRENT_INIT_ROUNDS {
+            let temp = tempdir().unwrap();
+            let db_path = temp.path().join("harness.db");
+            let results: Vec<Result<()>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..CONCURRENT_INIT_THREADS)
+                    .map(|_| scope.spawn(|| initialize_database(&db_path)))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().unwrap())
+                    .collect()
+            });
+            for result in results {
+                result.unwrap();
+            }
+        }
+    }
+
     fn legacy_sibling_tables() -> &'static str {
         r#"
 CREATE TABLE sessions (
@@ -1419,6 +1692,18 @@ CREATE TABLE tool_events (
   duration_ms INTEGER,
   input_text TEXT,
   output_text TEXT
+);
+CREATE TABLE files (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  path TEXT NOT NULL UNIQUE
+);
+CREATE TABLE event_files (
+  event_id INTEGER NOT NULL,
+  file_id INTEGER NOT NULL,
+  relationship TEXT NOT NULL,
+  PRIMARY KEY (event_id, file_id, relationship),
+  FOREIGN KEY (event_id) REFERENCES events(id) ON DELETE CASCADE,
+  FOREIGN KEY (file_id) REFERENCES files(id) ON DELETE CASCADE
 );
 CREATE TABLE compactions (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1867,5 +2152,278 @@ CREATE TABLE metadata (
             )
             .unwrap();
         assert_eq!(v4, 1);
+    }
+
+    const SEEDED_UUID: &str = "3f2b8c1d-9a4e-4b7f-8c2d-1e5f6a7b8c9d";
+
+    /// A store at the shape before migration 5, with event 1 (user.message)
+    /// from `seed_codex_event`.
+    fn build_pre_message_migration_store(db_path: &std::path::Path) {
+        let current_events = EVENTS_TABLE_WITH_UNCLASSIFIED.replace("events_rebuilt", "events");
+        build_legacy_store(db_path, &current_events, true);
+    }
+
+    fn insert_codex_event(conn: &rusqlite::Connection, id: i64, canonical_type: &str) {
+        conn.execute(
+            "INSERT INTO events(
+               id, tool, session_id, dedupe_key, schema_version, captured_at, source,
+               source_event_type, canonical_type, raw_file, raw_line, searchable_text,
+               compaction_state, payload_json
+             ) VALUES (?1, 'codex', 'session-1', ?2, 1, '2026-01-01T00:00:00Z', 'hook',
+               'x', ?3, 'raw/codex/codex_session-1.jsonl', ?1, '', 'none', '{}')",
+            rusqlite::params![id, format!("sha256:event-{id}"), canonical_type],
+        )
+        .unwrap();
+    }
+
+    fn count_where(conn: &rusqlite::Connection, table: &str, condition: &str) -> i64 {
+        conn.query_row(
+            &format!("SELECT COUNT(*) FROM {table} WHERE {condition}"),
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    fn message_rows(conn: &rusqlite::Connection) -> Vec<(i64, String, Option<String>)> {
+        let mut statement = conn
+            .prepare("SELECT id, role, text FROM messages ORDER BY id")
+            .unwrap();
+        let rows = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap();
+        rows.map(|row| row.unwrap()).collect()
+    }
+
+    #[test]
+    fn user_only_message_text_migration_nulls_other_roles_and_keeps_ids() {
+        let temp = tempdir().unwrap();
+        let db_path = temp.path().join("harness.db");
+        build_pre_message_migration_store(&db_path);
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        insert_codex_event(&conn, 2, "assistant.message");
+        insert_codex_event(&conn, 3, "tool.result");
+        conn.execute_batch(
+            "INSERT INTO messages(id, event_id, tool, session_id, role, text, sequence) VALUES
+               (10, 1, 'codex', 'session-1', 'user', 'legacy prompt', 1),
+               (11, 2, 'codex', 'session-1', 'assistant', 'answer', 2),
+               (12, 3, 'codex', 'session-1', 'tool', 'output', 3);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let conn = open_index(&db_path).unwrap();
+        assert_eq!(
+            message_rows(&conn),
+            vec![
+                (10, "user".to_string(), Some("legacy prompt".to_string())),
+                (11, "assistant".to_string(), None),
+                (12, "tool".to_string(), None),
+            ]
+        );
+        assert_eq!(
+            count_where(
+                &conn,
+                "sqlite_master",
+                "type = 'index' AND name = 'idx_messages_session_sequence'"
+            ),
+            1
+        );
+        assert_eq!(count_where(&conn, "schema_migrations", "version = 5"), 1);
+        drop(conn);
+
+        let conn = open_index(&db_path).unwrap();
+        assert_eq!(message_rows(&conn).len(), 3);
+        assert_eq!(count_where(&conn, "schema_migrations", "version = 5"), 1);
+    }
+
+    #[test]
+    fn messages_check_rejects_assistant_text_and_user_without_text() {
+        let temp = tempdir().unwrap();
+        let db_path = temp.path().join("harness.db");
+        initialize_database(&db_path).unwrap();
+        let conn = open_index(&db_path).unwrap();
+        conn.execute_batch(
+            "INSERT INTO sessions(tool, session_id, filename_session_id, raw_file)
+             VALUES ('codex', 'session-1', 'session-1', 'raw');",
+        )
+        .unwrap();
+        insert_codex_event(&conn, 1, "assistant.message");
+        insert_codex_event(&conn, 2, "user.message");
+        let insert = |event_id: i64, role: &str, text: Option<&str>| {
+            conn.execute(
+                "INSERT INTO messages(event_id, tool, session_id, role, text)
+                 VALUES (?1, 'codex', 'session-1', ?2, ?3)",
+                rusqlite::params![event_id, role, text],
+            )
+        };
+        assert!(insert(1, "assistant", Some("text")).is_err());
+        assert!(insert(2, "user", None).is_err());
+        assert!(insert(1, "assistant", None).is_ok());
+        assert!(insert(2, "user", Some("text")).is_ok());
+    }
+
+    #[test]
+    fn fresh_database_records_bounded_paths_and_commit_refs_but_not_message_rebuild() {
+        let temp = tempdir().unwrap();
+        let db_path = temp.path().join("harness.db");
+        initialize_database(&db_path).unwrap();
+        let conn = open_index(&db_path).unwrap();
+        assert_eq!(count_where(&conn, "schema_migrations", "version = 5"), 0);
+        assert_eq!(count_where(&conn, "schema_migrations", "version = 6"), 1);
+        assert_eq!(count_where(&conn, "schema_migrations", "version = 7"), 1);
+    }
+
+    #[test]
+    fn indexing_stores_text_for_user_events_and_null_for_assistant_events() {
+        let temp = tempdir().unwrap();
+        let home = temp.path().join("home");
+        crate::init_home(&home).unwrap();
+        crate::ingest_hook_event(
+            &home,
+            crate::Tool::Claude,
+            serde_json::json!({
+                "session_id": "roles-session",
+                "hook_event_name": "UserPromptSubmit",
+                "message_id": "roles-1",
+                "prompt": "user wording"
+            }),
+        )
+        .unwrap();
+        crate::ingest_hook_event(
+            &home,
+            crate::Tool::Claude,
+            serde_json::json!({
+                "session_id": "roles-session",
+                "hook_event_name": "MessageDisplay",
+                "message_id": "roles-2",
+                "final": true,
+                "text": "assistant wording"
+            }),
+        )
+        .unwrap();
+        crate::index_once(&home).unwrap();
+
+        let db_path = home.join("index").join("harness.db");
+        let conn = open_index(&db_path).unwrap();
+        let rows: Vec<(String, Option<String>)> = message_rows(&conn)
+            .into_iter()
+            .map(|(_, role, text)| (role, text))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("user".to_string(), Some("user wording".to_string())),
+                ("assistant".to_string(), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn bounded_file_paths_migration_keeps_only_storable_paths() {
+        let temp = tempdir().unwrap();
+        let db_path = temp.path().join("harness.db");
+        build_pre_message_migration_store(&db_path);
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let at_bound = format!("/{}", "a".repeat(MAX_STORED_PATH_BYTES - 1));
+        let over_bound = format!("/{}", "a".repeat(MAX_STORED_PATH_BYTES));
+        let multibyte_over_bound = "\u{e9}".repeat(MAX_STORED_PATH_BYTES / 2 + 1);
+        let paths = [
+            "/ok/file.rs".to_string(),
+            "line\nbreak".to_string(),
+            "carriage\rreturn".to_string(),
+            over_bound,
+            at_bound.clone(),
+            multibyte_over_bound,
+        ];
+        for (index, file_path) in paths.iter().enumerate() {
+            let file_id = i64::try_from(index).unwrap() + 1;
+            conn.execute(
+                "INSERT INTO files(id, path) VALUES (?1, ?2)",
+                rusqlite::params![file_id, file_path],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO event_files(event_id, file_id, relationship) VALUES (1, ?1, 'read')",
+                [file_id],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let conn = open_index(&db_path).unwrap();
+        let remaining: Vec<String> = conn
+            .prepare("SELECT path FROM files ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect();
+        assert_eq!(remaining, vec!["/ok/file.rs".to_string(), at_bound]);
+        let linked: Vec<i64> = conn
+            .prepare("SELECT file_id FROM event_files ORDER BY file_id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect();
+        assert_eq!(linked, vec![1, 5]);
+        let foreign_keys: i64 = conn
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(foreign_keys, 1);
+        assert_eq!(count_where(&conn, "schema_migrations", "version = 6"), 1);
+        drop(conn);
+
+        let conn = open_index(&db_path).unwrap();
+        assert_eq!(count_where(&conn, "schema_migrations", "version = 6"), 1);
+        assert_eq!(count_where(&conn, "files", "1 = 1"), 2);
+    }
+
+    #[test]
+    fn commit_refs_migration_drops_uuid_parts_and_keeps_real_refs() {
+        let temp = tempdir().unwrap();
+        let db_path = temp.path().join("harness.db");
+        build_pre_message_migration_store(&db_path);
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(EVENT_REFS_SCHEMA).unwrap();
+        conn.execute(
+            "UPDATE events SET searchable_text = ?1 WHERE id = 1",
+            [format!(
+                "run {SEEDED_UUID} fixed in 1a2b3c4d5e6f via PR #54"
+            )],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO event_refs(event_id, ref_kind, ref_value) VALUES
+               (1, 'commit', '3f2b8c1d'),
+               (1, 'commit', '1e5f6a7b8c9d'),
+               (1, 'commit', '1a2b3c4d5e6f'),
+               (1, 'pr', '#54');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let conn = open_index(&db_path).unwrap();
+        let refs: Vec<(String, String)> = conn
+            .prepare("SELECT ref_kind, ref_value FROM event_refs ORDER BY ref_kind, ref_value")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect();
+        assert_eq!(
+            refs,
+            vec![
+                ("commit".to_string(), "1a2b3c4d5e6f".to_string()),
+                ("pr".to_string(), "#54".to_string()),
+            ]
+        );
+        assert_eq!(count_where(&conn, "schema_migrations", "version = 7"), 1);
+        drop(conn);
+
+        let conn = open_index(&db_path).unwrap();
+        assert_eq!(count_where(&conn, "event_refs", "1 = 1"), 2);
+        assert_eq!(count_where(&conn, "schema_migrations", "version = 7"), 1);
     }
 }

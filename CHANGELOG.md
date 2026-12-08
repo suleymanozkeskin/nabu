@@ -5,6 +5,38 @@ in `docs/release-notes.md`.
 
 ## Unreleased
 
+- Store message text in `messages` only for user messages. The other roles
+  stored a second copy of text that `events.searchable_text` already holds,
+  and no reader used it. On the first open after the upgrade, a migration
+  rebuilds `messages` once; it needs free disk space about the size of that
+  table.
+
+- Store a file path only when it has no line break and is at most 4096 bytes
+  (Linux `PATH_MAX`). Values under `*_path` and `*_file` keys were stored even
+  when they held text blocks. A migration deletes the existing rows that break
+  this rule, together with their `event_files` links.
+
+- Do not store the 8- and 12-character parts of a UUID as commit references.
+  A migration rebuilds the commit references from the indexed text.
+
+- Add `nabu reclaim`. It returns the free pages inside `index/harness.db` to
+  the disk: it deletes the vector staging rows that a build without the
+  `semantic` feature never reads, runs the FTS5 `optimize` command, and runs
+  `VACUUM`. It holds the index lock, and it refuses to start unless the disk
+  has free space of twice the live database size. After `purge --session` or
+  `purge --before`, nabu prints a hint to run it on stderr.
+
+- Fix `database is locked` failures when processes start on one home at the
+  same time, as the Codex `Stop` hook does with `index --once` and the rollout
+  import. Schema setup now runs under a file lock (`index/.init.lock`), and an
+  index pass takes the write lock when it starts instead of at its first
+  write, so it waits for another writer instead of failing.
+
+The three migrations run once, when an index is first opened by this version.
+On a large index they can take minutes; index passes, rollout imports, and MCP
+reads wait for them. Live hook capture does not use the index and is not
+delayed.
+
 ## 0.1.10
 
 - Capture Codex replies and tool activity. At each `Stop` and `SubagentStop`

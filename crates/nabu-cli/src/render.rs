@@ -13,8 +13,8 @@ use crate::{DoctorTool, OutputFormat};
 use nabu_adapters::{claude_status, codex_status, opencode_status, pi_status, ConfigChangeReport};
 use nabu_core::{
     capture_freshness, doctor_with_options, index_freshness, latest_event, CaptureFreshness,
-    Corroboration, Error, IndexFreshness, PurgeAction, PurgeAllReport, PurgeTier, SearchPage,
-    SessionPage, SummaryKind, Tool,
+    Corroboration, Error, IndexFreshness, PurgeAction, PurgeAllReport, PurgeTier, ReclaimReport,
+    SearchPage, SessionPage, SummaryKind, Tool, VectorStagingOutcome,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -126,6 +126,7 @@ fn cli_error_code(error: &Error) -> &'static str {
         }
         Error::HomeUnavailable | Error::Io { .. } => "STORAGE_UNAVAILABLE",
         Error::Sqlite { .. } => "INDEX_UNAVAILABLE",
+        Error::InsufficientDiskSpace { .. } => "STORAGE_UNAVAILABLE",
         Error::TimeFormat(_) => "INTERNAL_ERROR",
     }
 }
@@ -180,6 +181,29 @@ impl std::fmt::Display for ByteSize {
             write!(formatter, "{bytes} {}", UNITS[unit])
         } else {
             write!(formatter, "{value:.1} {}", UNITS[unit])
+        }
+    }
+}
+
+pub(crate) fn print_reclaim_report(report: &ReclaimReport) {
+    println!("nabu reclaim");
+    println!(
+        "  index size before: {}",
+        ByteSize(report.database_bytes_before)
+    );
+    println!(
+        "  index size after:  {}",
+        ByteSize(report.database_bytes_after)
+    );
+    match report.vector_staging {
+        VectorStagingOutcome::Removed { units, texts } => {
+            println!("  vector staging:    removed {units} units and {texts} texts");
+        }
+        VectorStagingOutcome::KeptForSemanticBuild => {
+            println!("  vector staging:    kept (this build uses it)");
+        }
+        VectorStagingOutcome::NoStagingTables => {
+            println!("  vector staging:    none present");
         }
     }
 }

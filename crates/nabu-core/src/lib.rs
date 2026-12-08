@@ -117,6 +117,9 @@ pub use options::{
 mod purge;
 pub use purge::{purge_all, purge_before, purge_session};
 
+mod reclaim;
+pub use reclaim::{reclaim_index, ReclaimReport, VectorStagingOutcome};
+
 mod doctor;
 pub use doctor::{
     capture_freshness, doctor, doctor_with_options, doctor_with_progress, index_freshness,

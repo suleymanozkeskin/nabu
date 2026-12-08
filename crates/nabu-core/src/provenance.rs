@@ -71,9 +71,19 @@ pub(crate) fn extract_refs(text: &str) -> Vec<ProvenanceRef> {
 
     // Commit SHAs: 7-40 hex chars bounded by non-hex-word characters, rejecting
     // decimal-only tokens (years, counts) and `0x`-prefixed literals.
+    // A capture inside a UUID (`8-4-4-4-12` hex groups) is a UUID part, not a
+    // commit, and is skipped.
+    let uuid_ranges: Vec<std::ops::Range<usize>> = uuid_regex()
+        .find_iter(text)
+        .map(|found| found.range())
+        .collect();
     for captures in commit_regex().captures_iter(text) {
-        let sha = &captures["sha"];
-        if is_plausible_commit_sha(sha) {
+        let sha_match = captures.name("sha").expect("commit regex has a sha group");
+        let sha = sha_match.as_str();
+        let inside_uuid = uuid_ranges
+            .iter()
+            .any(|range| range.start <= sha_match.start() && sha_match.end() <= range.end);
+        if !inside_uuid && is_plausible_commit_sha(sha) {
             found.insert(ProvenanceRef {
                 kind: RefKind::Commit,
                 value: sha.to_ascii_lowercase(),
@@ -131,6 +141,14 @@ fn pr_hash_regex() -> &'static Regex {
             r"(?i)(?:^|[^0-9A-Za-z/#])(?:[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+)?(?:PR\s*)?#(?P<num>[0-9]{1,9})(?:[^0-9A-Za-z]|$)",
         )
         .expect("valid pr hash regex")
+    })
+}
+
+fn uuid_regex() -> &'static Regex {
+    static REGEX: OnceLock<Regex> = OnceLock::new();
+    REGEX.get_or_init(|| {
+        Regex::new(r"(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+            .expect("valid uuid regex")
     })
 }
 
@@ -283,19 +301,14 @@ mod tests {
     }
 
     #[test]
-    fn uuid_segments_are_documented_boundary() {
-        // A canonical UUID is hyphen-bounded 8/4/4/4/12 groups. Runs of 7+ hex
-        // are candidates: the 8-char `550e8400` block is hex of SHA length and
-        // letter-bearing, so it extracts (an unavoidable, accepted false
-        // positive). The 12-char node `446655440000` is decimal-only, so the
-        // plausibility guard rejects it; the 4-char middle groups are too short.
-        // This documents the precision boundary: a hex-letter-bearing 7-40 run
-        // is indistinguishable from an abbreviated SHA by text alone.
+    fn uuid_segments_are_not_commits() {
+        // Every hex group of a canonical UUID (8/4/4/4/12) is a UUID part,
+        // including the letter-bearing 8-char block that has SHA length.
         let refs = values(
             "id 550e8400-e29b-41d4-a716-446655440000 here",
             RefKind::Commit,
         );
-        assert_eq!(refs, vec!["550e8400".to_string()]);
+        assert!(refs.is_empty());
     }
 
     #[test]
@@ -320,5 +333,40 @@ mod tests {
     fn empty_text_yields_nothing() {
         assert!(extract_refs("").is_empty());
         assert!(extract_refs("no refs in this plain sentence at all").is_empty());
+    }
+
+    const UUID: &str = "3f2b8c1d-9a4e-4b7f-8c2d-1e5f6a7b8c9d";
+
+    #[test]
+    fn uuid_alone_yields_no_commit() {
+        assert!(values(UUID, RefKind::Commit).is_empty());
+        assert!(values(&format!("id={UUID}."), RefKind::Commit).is_empty());
+    }
+
+    #[test]
+    fn uuid_and_real_sha_yield_only_the_sha() {
+        assert_eq!(
+            values(
+                &format!("session {UUID} fixed in 1a2b3c4d5e6f"),
+                RefKind::Commit
+            ),
+            vec!["1a2b3c4d5e6f".to_string()]
+        );
+    }
+
+    #[test]
+    fn non_uuid_hyphenated_hex_keeps_both_commits() {
+        assert_eq!(
+            values("abc1234 and def5678", RefKind::Commit),
+            vec!["abc1234".to_string(), "def5678".to_string()]
+        );
+    }
+
+    #[test]
+    fn pr_next_to_uuid_is_kept() {
+        assert_eq!(
+            values(&format!("{UUID} landed via PR #54"), RefKind::Pr),
+            vec!["#54".to_string()]
+        );
     }
 }

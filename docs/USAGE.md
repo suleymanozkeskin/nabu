@@ -640,6 +640,28 @@ nabu purge --all --keep-model --yes
 - The installed `nabu` binary is not removed; it lives outside the store.
 - Refuses to run against the filesystem root, `$HOME`, or any directory that carries no nabu marker (`config.toml`/`index`/`raw`), so a mistyped `--home` errors instead of deleting.
 
+`purge --session` and `purge --before` delete index rows, but SQLite keeps the freed pages inside `index/harness.db` for later writes. Run `nabu reclaim` to return them to the disk.
+
+### `nabu reclaim` — return free index space to the disk
+
+```shell
+nabu reclaim [--json]
+```
+
+| Flag | Description | Default |
+| --- | --- | --- |
+| `--json` | Print the report as JSON. | off |
+
+Rewrites `index/harness.db` without its free pages. Steps, in order:
+
+1. Takes the index lock (`index/.index.lock`) and holds it until the end. It waits for a running index pass; hook-triggered index passes skip while it runs and catch up on the next hook. Live hook capture does not use the index, so no event is lost.
+2. Opens the index, which applies pending schema migrations.
+3. Checks free disk space: the volume of `index/` must have at least twice the live database size free, because `VACUUM` writes a temporary copy and a write-ahead log of that size. When it has less, `reclaim` exits with an error that states both numbers, and changes nothing. A full disk would also stop raw capture.
+4. In a build without the `semantic` feature, deletes the rows of `vector_units` and `vector_unit_texts`. These tables stage text for embeddings, and only a semantic build reads them. A semantic build keeps them.
+5. Runs the FTS5 `optimize` command, `VACUUM`, and a truncating WAL checkpoint.
+
+The report states the database size before and after, and what happened to the vector staging rows. Raw files, spool, blobs, and checkpoints are not touched. `reclaim` can run again at any time; on a database without free pages it only rewrites the file.
+
 ### `nabu bench` — micro-benchmark ingest and search
 
 Two subcommands: `ingest` and `search`.

@@ -98,9 +98,10 @@ CREATE TABLE IF NOT EXISTS messages (
   tool TEXT NOT NULL CHECK (tool IN ('codex', 'claude', 'opencode', 'pi')),
   session_id TEXT NOT NULL,
   role TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'system', 'tool')),
-  text TEXT NOT NULL,
+  text TEXT,
   is_delta INTEGER NOT NULL DEFAULT 0 CHECK (is_delta IN (0, 1)),
   sequence INTEGER,
+  CHECK ((role = 'user') = (text IS NOT NULL)),
   FOREIGN KEY (event_id) REFERENCES events(id) ON DELETE CASCADE
 );
 

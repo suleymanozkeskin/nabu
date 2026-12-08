@@ -138,10 +138,16 @@ where
     let db_path = home.join("index").join("harness.db");
     let mut conn = open_index(&db_path)?;
     ensure_semantic_vector_schema(&conn, &db_path)?;
-    let tx = conn.transaction().map_err(|source| Error::Sqlite {
-        path: db_path.clone(),
-        source,
-    })?;
+    // Immediate: the pass reads checkpoints and then writes. A deferred
+    // transaction that reads first fails at once with `database is locked`
+    // when another process commits before its first write; an immediate one
+    // takes the write lock at BEGIN and waits for it under busy_timeout.
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|source| Error::Sqlite {
+            path: db_path.clone(),
+            source,
+        })?;
 
     let mut indexed_events = 0usize;
     let mut touched_sessions = HashSet::new();
@@ -513,6 +519,21 @@ fn insert_indexed_event(
     Ok(true)
 }
 
+/// The `messages.text` value stored for an event. Only user messages keep
+/// their text; every other role stores NULL because `events.searchable_text`
+/// already holds it. Matches the `messages` CHECK in `schema.sql`.
+fn stored_message_text(
+    canonical_type: CanonicalType,
+    search_document: &SearchDocument,
+) -> Option<String> {
+    match canonical_type {
+        CanonicalType::UserMessage => {
+            Some(message_text_for_document(canonical_type, search_document).to_string())
+        }
+        _ => None,
+    }
+}
+
 // Row-insert helper threading the parsed event plus its raw-file coordinates;
 // the arguments are distinct positional facts, not a struct in disguise.
 #[allow(clippy::too_many_arguments)]
@@ -535,7 +556,7 @@ fn insert_derived_rows(
                 envelope.tool.as_str(),
                 &envelope.session_id,
                 role,
-                message_text_for_document(envelope.canonical_type, search_document),
+                stored_message_text(envelope.canonical_type, search_document),
                 i64::from(envelope.canonical_type == CanonicalType::AssistantDelta),
                 envelope.sequence,
             ),
