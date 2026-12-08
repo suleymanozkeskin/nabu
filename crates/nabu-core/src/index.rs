@@ -513,6 +513,21 @@ fn insert_indexed_event(
     Ok(true)
 }
 
+/// The `messages.text` value stored for an event. Only user messages keep
+/// their text; every other role stores NULL because `events.searchable_text`
+/// already holds it. Matches the `messages` CHECK in `schema.sql`.
+fn stored_message_text(
+    canonical_type: CanonicalType,
+    search_document: &SearchDocument,
+) -> Option<String> {
+    match canonical_type {
+        CanonicalType::UserMessage => {
+            Some(message_text_for_document(canonical_type, search_document).to_string())
+        }
+        _ => None,
+    }
+}
+
 // Row-insert helper threading the parsed event plus its raw-file coordinates;
 // the arguments are distinct positional facts, not a struct in disguise.
 #[allow(clippy::too_many_arguments)]
@@ -535,7 +550,7 @@ fn insert_derived_rows(
                 envelope.tool.as_str(),
                 &envelope.session_id,
                 role,
-                message_text_for_document(envelope.canonical_type, search_document),
+                stored_message_text(envelope.canonical_type, search_document),
                 i64::from(envelope.canonical_type == CanonicalType::AssistantDelta),
                 envelope.sequence,
             ),

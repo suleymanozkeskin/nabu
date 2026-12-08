@@ -9,6 +9,18 @@ use crate::{
 use serde_json::Value;
 use std::collections::BTreeSet;
 
+/// Longest file path stored in `files.path`, in bytes. Linux `PATH_MAX` is
+/// the largest path limit of the supported platforms (macOS is 1024); a longer
+/// value is not a path the OS can open.
+pub(crate) const MAX_STORED_PATH_BYTES: usize = 4096;
+
+/// The single rule for a storable file path: no line break and at most
+/// [`MAX_STORED_PATH_BYTES`] bytes. The migration that prunes existing
+/// `files` rows applies the same rule in SQL.
+pub(crate) fn is_storable_path(text: &str) -> bool {
+    !text.contains(['\n', '\r']) && text.len() <= MAX_STORED_PATH_BYTES
+}
+
 pub(crate) fn file_paths_for_payload(payload: &Value) -> Vec<String> {
     let mut paths = BTreeSet::new();
     collect_file_paths(payload, None, &mut paths);
@@ -20,7 +32,7 @@ fn collect_file_paths(value: &Value, key: Option<&str>, output: &mut BTreeSet<St
         Value::String(text) => {
             if key.is_some_and(is_file_path_key) || looks_like_file_path(text) {
                 let text = text.trim();
-                if !text.is_empty() {
+                if !text.is_empty() && is_storable_path(text) {
                     output.insert(text.to_string());
                 }
             }
@@ -749,4 +761,48 @@ pub(crate) fn compaction_state_for(canonical_type: CanonicalType) -> &'static st
 
 pub(crate) fn string_field<'a>(payload: &'a Value, key: &str) -> Option<&'a str> {
     payload.get(key).and_then(Value::as_str)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn stored(path: &str) -> Vec<String> {
+        file_paths_for_payload(&json!({ "file_path": path }))
+    }
+
+    #[test]
+    fn file_path_with_line_feed_is_dropped() {
+        assert!(stored("/tmp/a\nb").is_empty());
+    }
+
+    #[test]
+    fn file_path_with_carriage_return_is_dropped() {
+        assert!(stored("/tmp/a\rb").is_empty());
+    }
+
+    #[test]
+    fn file_path_over_the_byte_bound_is_dropped() {
+        let path = format!("/{}", "a".repeat(MAX_STORED_PATH_BYTES));
+        assert_eq!(path.len(), MAX_STORED_PATH_BYTES + 1);
+        assert!(stored(&path).is_empty());
+    }
+
+    #[test]
+    fn file_path_at_the_byte_bound_is_kept() {
+        let path = format!("/{}", "a".repeat(MAX_STORED_PATH_BYTES - 1));
+        assert_eq!(path.len(), MAX_STORED_PATH_BYTES);
+        assert_eq!(stored(&path), vec![path]);
+    }
+
+    #[test]
+    fn normal_file_path_is_kept() {
+        assert_eq!(stored("/tmp/a.rs"), vec!["/tmp/a.rs".to_string()]);
+    }
+
+    #[test]
+    fn prefix_detected_path_with_line_break_is_dropped() {
+        assert!(file_paths_for_payload(&json!({ "note": "/etc/hosts\nmore" })).is_empty());
+    }
 }
