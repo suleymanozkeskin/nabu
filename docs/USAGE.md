@@ -654,7 +654,7 @@ nabu reclaim [--json]
 
 Rewrites `index/harness.db` without its free pages. Steps, in order:
 
-1. Takes the index lock (`index/.index.lock`) and holds it until the end. It waits for a running index pass; hook-triggered index passes skip while it runs and catch up on the next hook. Capture does not use the index, so no event is lost.
+1. Takes the index lock (`index/.index.lock`) and holds it until the end. It waits for a running index pass; hook-triggered index passes skip while it runs and catch up on the next hook. Live hook capture does not use the index, so no event is lost.
 2. Opens the index, which applies pending schema migrations.
 3. Checks free disk space: the volume of `index/` must have at least twice the live database size free, because `VACUUM` writes a temporary copy and a write-ahead log of that size. When it has less, `reclaim` exits with an error that states both numbers, and changes nothing. A full disk would also stop raw capture.
 4. In a build without the `semantic` feature, deletes the rows of `vector_units` and `vector_unit_texts`. These tables stage text for embeddings, and only a semantic build reads them. A semantic build keeps them.

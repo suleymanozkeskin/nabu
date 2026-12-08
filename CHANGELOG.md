@@ -26,9 +26,16 @@ in `docs/release-notes.md`.
   has free space of twice the live database size. After `purge --session` or
   `purge --before`, nabu prints a hint to run it on stderr.
 
+- Fix `database is locked` failures when processes start on one home at the
+  same time, as the Codex `Stop` hook does with `index --once` and the rollout
+  import. Schema setup now runs under a file lock (`index/.init.lock`), and an
+  index pass takes the write lock when it starts instead of at its first
+  write, so it waits for another writer instead of failing.
+
 The three migrations run once, when an index is first opened by this version.
-On a large index they can take minutes; index passes and MCP reads wait for
-them. Capture does not use the index and is not delayed.
+On a large index they can take minutes; index passes, rollout imports, and MCP
+reads wait for them. Live hook capture does not use the index and is not
+delayed.
 
 ## 0.1.10
 
