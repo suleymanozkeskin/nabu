@@ -257,26 +257,40 @@ mod tests {
         (temp, home)
     }
 
-    /// Create the two staging tables (if absent) and fill them. Foreign keys
-    /// are off for the insert because no `events` row backs the staged units.
+    /// Fill the two staging tables with rows that fit the schema a semantic
+    /// build creates. A build without `semantic` has no such tables, so they
+    /// are created here with the same columns. Foreign keys are off for the
+    /// insert because no `events` row backs the staged units.
     fn stage_vector_rows(home: &Path, units: u64, texts: u64) {
         let conn = open_index(&home.join("index").join("harness.db")).unwrap();
         conn.execute_batch(
             "PRAGMA foreign_keys = OFF;
              CREATE TABLE IF NOT EXISTS vector_units (
-               id INTEGER PRIMARY KEY, event_id INTEGER NOT NULL, text_hash TEXT NOT NULL,
-               padding TEXT NOT NULL DEFAULT ''
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               event_id INTEGER NOT NULL,
+               tool TEXT NOT NULL,
+               session_id TEXT NOT NULL,
+               unit_kind TEXT NOT NULL,
+               unit_index INTEGER NOT NULL DEFAULT 0,
+               text_hash TEXT NOT NULL,
+               raw_file TEXT NOT NULL,
+               raw_line INTEGER,
+               raw_offset INTEGER,
+               created_at TEXT NOT NULL
              );
              CREATE TABLE IF NOT EXISTS vector_unit_texts (
                text_hash TEXT PRIMARY KEY, text TEXT NOT NULL, created_at TEXT NOT NULL
              );",
         )
         .unwrap();
+        // Long values so that deleting the rows frees whole pages.
         let padding = "x".repeat(2000);
         for index in 0..units {
             conn.execute(
-                "INSERT INTO vector_units (event_id, text_hash, padding) VALUES (?1, ?2, ?3)",
-                rusqlite::params![index as i64, format!("h{index}"), padding],
+                "INSERT INTO vector_units
+                   (event_id, tool, session_id, unit_kind, text_hash, raw_file, created_at)
+                 VALUES (?1, 'codex', 'session-1', 'user_text', ?2, ?3, 't')",
+                rusqlite::params![index as i64 + 1, format!("h{index}"), padding],
             )
             .unwrap();
         }
