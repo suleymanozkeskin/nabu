@@ -5,6 +5,8 @@ in `docs/release-notes.md`.
 
 ## Unreleased
 
+## 0.1.11
+
 - Store message text in `messages` only for user messages. The other roles
   stored a second copy of text that `events.searchable_text` already holds,
   and no reader used it. On the first open after the upgrade, a migration
