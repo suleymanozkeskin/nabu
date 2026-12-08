@@ -138,10 +138,16 @@ where
     let db_path = home.join("index").join("harness.db");
     let mut conn = open_index(&db_path)?;
     ensure_semantic_vector_schema(&conn, &db_path)?;
-    let tx = conn.transaction().map_err(|source| Error::Sqlite {
-        path: db_path.clone(),
-        source,
-    })?;
+    // Immediate: the pass reads checkpoints and then writes. A deferred
+    // transaction that reads first fails at once with `database is locked`
+    // when another process commits before its first write; an immediate one
+    // takes the write lock at BEGIN and waits for it under busy_timeout.
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|source| Error::Sqlite {
+            path: db_path.clone(),
+            source,
+        })?;
 
     let mut indexed_events = 0usize;
     let mut touched_sessions = HashSet::new();

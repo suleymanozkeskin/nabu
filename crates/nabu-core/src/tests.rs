@@ -6738,3 +6738,52 @@ fn codex_hook_tool_result_and_rollout_item_are_both_kept_and_merged_in_search() 
     assert_eq!(page.results.len(), 1);
     assert_eq!(page.results[0].also_at.len(), 1);
 }
+
+/// Rounds of concurrent index passes; with a deferred transaction, most
+/// rounds of four threads ended in an immediate `database is locked`.
+const CONCURRENT_INDEX_ROUNDS: usize = 10;
+const CONCURRENT_INDEX_THREADS: usize = 4;
+
+#[test]
+fn concurrent_ingest_and_index_passes_on_one_home_all_succeed() {
+    for _ in 0..CONCURRENT_INDEX_ROUNDS {
+        let temp = tempdir().unwrap();
+        let home = temp.path().join("home");
+        init_home(&home).unwrap();
+        let results: Vec<Result<IndexReport>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..CONCURRENT_INDEX_THREADS)
+                .map(|thread| {
+                    let home = home.clone();
+                    scope.spawn(move || {
+                        ingest_hook_event(
+                            &home,
+                            Tool::Claude,
+                            json!({
+                                "session_id": format!("concurrent-index-{thread}"),
+                                "hook_event_name": "UserPromptSubmit",
+                                "message_id": format!("concurrent-index-message-{thread}"),
+                                "cwd": "/tmp/nabu-fixture",
+                                "project_root": "/tmp/nabu-fixture",
+                                "prompt": "concurrent index pass marker"
+                            }),
+                        )
+                        .unwrap();
+                        index_once(&home)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect()
+        });
+        for result in results {
+            result.unwrap();
+        }
+        let conn = Connection::open(home.join("index").join("harness.db")).unwrap();
+        let indexed: i64 = conn
+            .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(indexed, CONCURRENT_INDEX_THREADS as i64);
+    }
+}
