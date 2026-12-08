@@ -27,6 +27,16 @@ pub enum Error {
         #[source]
         source: rusqlite::Error,
     },
+    /// A maintenance step needs more free disk space than the volume has.
+    /// Raised before the step changes anything.
+    #[error(
+        "not enough free disk space at {path}: reclaim needs {required_bytes} bytes, {available_bytes} are available"
+    )]
+    InsufficientDiskSpace {
+        path: PathBuf,
+        required_bytes: u64,
+        available_bytes: u64,
+    },
     #[error("semantic search unavailable: {0}")]
     SemanticUnavailable(String),
     #[error("json error: {0}")]

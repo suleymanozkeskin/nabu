@@ -1,0 +1,383 @@
+//! `nabu reclaim`: return free space inside `index/harness.db` to the disk.
+//!
+//! The index is derived state. Reclaim removes only derived data the installed
+//! build does not read, then rewrites the database file with `VACUUM`.
+
+use crate::{chmod, init_home, open_index, table_exists, Error, Result};
+use fs2::FileExt;
+use rusqlite::Connection;
+use serde::Serialize;
+use std::fs::{self, File, OpenOptions};
+use std::path::Path;
+
+/// `VACUUM` can need free space of twice the database: a temporary copy plus
+/// the write-ahead log (SQLite documentation, "VACUUM").
+const VACUUM_FREE_SPACE_FACTOR: u64 = 2;
+
+/// Tables that stage embedding input. A build without `semantic` never reads
+/// them; a build with `semantic` needs them to embed.
+#[cfg(not(feature = "semantic"))]
+const VECTOR_STAGING_TABLES: [&str; 2] = ["vector_units", "vector_unit_texts"];
+
+/// What reclaim did to the vector staging tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VectorStagingOutcome {
+    /// The tables existed and their rows were deleted.
+    Removed { units: u64, texts: u64 },
+    /// This build has the `semantic` feature, so the rows were left in place.
+    KeptForSemanticBuild,
+    /// The index has no vector staging tables.
+    NoStagingTables,
+}
+
+/// Result of one reclaim run. Sizes are the byte length of `harness.db` after
+/// its write-ahead log is checkpointed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ReclaimReport {
+    pub database_bytes_before: u64,
+    pub database_bytes_after: u64,
+    pub vector_staging: VectorStagingOutcome,
+}
+
+/// Page counts and page size read from the open database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DatabaseExtent {
+    page_count: u64,
+    freelist_count: u64,
+    page_size: u64,
+}
+
+/// Rewrite `harness.db` without its free pages and drop unused derived data.
+///
+/// Effects, in order:
+/// - Takes `index/.index.lock` with a blocking exclusive lock and holds it
+///   until return. It waits for a running index pass; hook-spawned passes skip
+///   while it is held.
+/// - Opens the index, which applies pending migrations.
+/// - Fails with [`Error::InsufficientDiskSpace`] when the volume holds less
+///   than twice the live database size. Nothing has changed at that point.
+/// - Without the `semantic` feature, deletes all rows of `vector_units` and
+///   `vector_unit_texts`.
+/// - Runs the FTS `optimize` command, `VACUUM`, and a truncating checkpoint.
+///
+/// Does not touch raw files, spool, blobs, or captured events. After a failure
+/// past the space check, the deletes and `optimize` may be applied while
+/// `VACUUM` did not run; the index stays valid. Safe to run again.
+pub fn reclaim_index(home: &Path) -> Result<ReclaimReport> {
+    init_home(home)?;
+    let index_dir = home.join("index");
+    let _lock = lock_index_exclusive(&index_dir.join(".index.lock"))?;
+
+    let db_path = index_dir.join("harness.db");
+    let conn = open_index(&db_path)?;
+    checkpoint_truncate(&conn, &db_path)?;
+    let database_bytes_before = file_len(&db_path)?;
+
+    let extent = read_extent(&conn, &db_path)?;
+    let available_bytes = fs2::available_space(&index_dir).map_err(|source| Error::Io {
+        path: index_dir.clone(),
+        source,
+    })?;
+    ensure_free_space(&db_path, extent.live_bytes(), available_bytes)?;
+    point_temp_files_at(&conn, &db_path, &index_dir)?;
+
+    let vector_staging = clear_vector_staging(&conn, &db_path)?;
+    sql(
+        &conn,
+        &db_path,
+        "INSERT INTO events_fts(events_fts) VALUES('optimize')",
+    )?;
+    sql(&conn, &db_path, "VACUUM")?;
+    checkpoint_truncate(&conn, &db_path)?;
+
+    Ok(ReclaimReport {
+        database_bytes_before,
+        database_bytes_after: file_len(&db_path)?,
+        vector_staging,
+    })
+}
+
+impl DatabaseExtent {
+    /// Bytes held by pages in use; free pages are excluded.
+    fn live_bytes(self) -> u64 {
+        self.page_count
+            .saturating_sub(self.freelist_count)
+            .saturating_mul(self.page_size)
+    }
+}
+
+/// Free bytes `VACUUM` needs for a database whose pages in use total `live_bytes`.
+fn required_free_bytes(live_bytes: u64) -> u64 {
+    live_bytes.saturating_mul(VACUUM_FREE_SPACE_FACTOR)
+}
+
+/// Pure space rule: passes when `available_bytes` is at least the requirement.
+/// Returns [`Error::InsufficientDiskSpace`] with both numbers otherwise.
+fn ensure_free_space(path: &Path, live_bytes: u64, available_bytes: u64) -> Result<()> {
+    let required_bytes = required_free_bytes(live_bytes);
+    match available_bytes >= required_bytes {
+        true => Ok(()),
+        false => Err(Error::InsufficientDiskSpace {
+            path: path.to_path_buf(),
+            required_bytes,
+            available_bytes,
+        }),
+    }
+}
+
+/// Open the lock file with the options of `index_once_single_flight` and wait
+/// for an exclusive lock. The lock is released when the returned file drops.
+fn lock_index_exclusive(lock_path: &Path) -> Result<File> {
+    let io_error = |source| Error::Io {
+        path: lock_path.to_path_buf(),
+        source,
+    };
+    let lock_file = OpenOptions::new()
+        .create(true)
+        // Lock sentinel: content is never written, so do not truncate.
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .map_err(io_error)?;
+    chmod(lock_path, 0o600)?;
+    lock_file.lock_exclusive().map_err(io_error)?;
+    Ok(lock_file)
+}
+
+fn file_len(path: &Path) -> Result<u64> {
+    fs::metadata(path)
+        .map(|metadata| metadata.len())
+        .map_err(|source| Error::Io {
+            path: path.to_path_buf(),
+            source,
+        })
+}
+
+fn sqlite_error(path: &Path) -> impl Fn(rusqlite::Error) -> Error + '_ {
+    |source| Error::Sqlite {
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
+/// Run one statement that returns no rows. Does not retry.
+fn sql(conn: &Connection, db_path: &Path, statement: &str) -> Result<()> {
+    conn.execute_batch(statement).map_err(sqlite_error(db_path))
+}
+
+/// Move the write-ahead log into the main file and cut it to zero bytes.
+fn checkpoint_truncate(conn: &Connection, db_path: &Path) -> Result<()> {
+    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+        .map_err(sqlite_error(db_path))
+}
+
+fn read_extent(conn: &Connection, db_path: &Path) -> Result<DatabaseExtent> {
+    let read = |pragma: &str| -> Result<u64> {
+        conn.query_row(&format!("PRAGMA {pragma}"), [], |row| row.get::<_, u64>(0))
+            .map_err(sqlite_error(db_path))
+    };
+    Ok(DatabaseExtent {
+        page_count: read("page_count")?,
+        freelist_count: read("freelist_count")?,
+        page_size: read("page_size")?,
+    })
+}
+
+/// Set `PRAGMA temp_store_directory` to `index_dir` and read it back, so the
+/// `VACUUM` copy and the database share one volume. Fails with
+/// [`Error::Validation`] when SQLite does not report the directory back.
+fn point_temp_files_at(conn: &Connection, db_path: &Path, index_dir: &Path) -> Result<()> {
+    let directory = index_dir.to_str().ok_or_else(|| {
+        Error::Validation(format!(
+            "index directory is not valid UTF-8: {}",
+            index_dir.display()
+        ))
+    })?;
+    let quoted = directory.replace('\'', "''");
+    sql(
+        conn,
+        db_path,
+        &format!("PRAGMA temp_store_directory = '{quoted}'"),
+    )?;
+    let reported: String = conn
+        .query_row("PRAGMA temp_store_directory", [], |row| row.get(0))
+        .map_err(sqlite_error(db_path))?;
+    match reported == directory {
+        true => Ok(()),
+        false => Err(Error::Validation(format!(
+            "SQLite temp_store_directory is {reported:?}, expected {directory:?}"
+        ))),
+    }
+}
+
+/// Delete every row of the vector staging tables. Build without `semantic`.
+#[cfg(not(feature = "semantic"))]
+fn clear_vector_staging(conn: &Connection, db_path: &Path) -> Result<VectorStagingOutcome> {
+    let mut deleted = [0u64; 2];
+    let mut found_any = false;
+    for (slot, table) in deleted.iter_mut().zip(VECTOR_STAGING_TABLES) {
+        if table_exists(conn, db_path, table)? {
+            found_any = true;
+            let rows = conn
+                .execute(&format!("DELETE FROM {table}"), [])
+                .map_err(sqlite_error(db_path))?;
+            *slot = rows as u64;
+        }
+    }
+    Ok(match found_any {
+        true => VectorStagingOutcome::Removed {
+            units: deleted[0],
+            texts: deleted[1],
+        },
+        false => VectorStagingOutcome::NoStagingTables,
+    })
+}
+
+/// Keep the vector staging rows. Build with `semantic`.
+#[cfg(feature = "semantic")]
+fn clear_vector_staging(_conn: &Connection, _db_path: &Path) -> Result<VectorStagingOutcome> {
+    Ok(VectorStagingOutcome::KeptForSemanticBuild)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn home_with_index() -> (tempfile::TempDir, std::path::PathBuf) {
+        let temp = tempdir().unwrap();
+        let home = temp.path().join("home");
+        init_home(&home).unwrap();
+        let db_path = home.join("index").join("harness.db");
+        drop(open_index(&db_path).unwrap());
+        (temp, home)
+    }
+
+    /// Create the two staging tables (if absent) and fill them. Foreign keys
+    /// are off for the insert because no `events` row backs the staged units.
+    fn stage_vector_rows(home: &Path, units: u64, texts: u64) {
+        let conn = open_index(&home.join("index").join("harness.db")).unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             CREATE TABLE IF NOT EXISTS vector_units (
+               id INTEGER PRIMARY KEY, event_id INTEGER NOT NULL, text_hash TEXT NOT NULL,
+               padding TEXT NOT NULL DEFAULT ''
+             );
+             CREATE TABLE IF NOT EXISTS vector_unit_texts (
+               text_hash TEXT PRIMARY KEY, text TEXT NOT NULL, created_at TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+        let padding = "x".repeat(2000);
+        for index in 0..units {
+            conn.execute(
+                "INSERT INTO vector_units (event_id, text_hash, padding) VALUES (?1, ?2, ?3)",
+                rusqlite::params![index as i64, format!("h{index}"), padding],
+            )
+            .unwrap();
+        }
+        for index in 0..texts {
+            conn.execute(
+                "INSERT INTO vector_unit_texts (text_hash, text, created_at) VALUES (?1, ?2, 't')",
+                rusqlite::params![format!("h{index}"), padding],
+            )
+            .unwrap();
+        }
+    }
+
+    fn count(home: &Path, table: &str) -> i64 {
+        let conn = open_index(&home.join("index").join("harness.db")).unwrap();
+        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn sqlite_accepts_temp_store_directory() {
+        let (_temp, home) = home_with_index();
+        let db_path = home.join("index").join("harness.db");
+        let conn = open_index(&db_path).unwrap();
+        point_temp_files_at(&conn, &db_path, &home.join("index")).unwrap();
+    }
+
+    #[cfg(not(feature = "semantic"))]
+    #[test]
+    fn reclaim_removes_vector_staging_rows_and_shrinks_the_file() {
+        let (_temp, home) = home_with_index();
+        stage_vector_rows(&home, 300, 200);
+        let report = reclaim_index(&home).unwrap();
+        assert_eq!(
+            report.vector_staging,
+            VectorStagingOutcome::Removed {
+                units: 300,
+                texts: 200,
+            }
+        );
+        assert_eq!(count(&home, "vector_units"), 0);
+        assert_eq!(count(&home, "vector_unit_texts"), 0);
+        assert!(report.database_bytes_after < report.database_bytes_before);
+    }
+
+    #[cfg(feature = "semantic")]
+    #[test]
+    fn reclaim_keeps_vector_staging_rows_in_a_semantic_build() {
+        let (_temp, home) = home_with_index();
+        stage_vector_rows(&home, 3, 2);
+        let report = reclaim_index(&home).unwrap();
+        assert_eq!(
+            report.vector_staging,
+            VectorStagingOutcome::KeptForSemanticBuild
+        );
+        assert_eq!(count(&home, "vector_units"), 3);
+        assert_eq!(count(&home, "vector_unit_texts"), 2);
+    }
+
+    #[cfg(not(feature = "semantic"))]
+    #[test]
+    fn reclaim_reports_no_staging_tables_when_they_are_absent() {
+        let (_temp, home) = home_with_index();
+        let report = reclaim_index(&home).unwrap();
+        assert_eq!(report.vector_staging, VectorStagingOutcome::NoStagingTables);
+        assert!(report.database_bytes_after <= report.database_bytes_before);
+    }
+
+    #[test]
+    fn required_free_bytes_is_twice_the_live_bytes() {
+        assert_eq!(required_free_bytes(1000), 2000);
+        assert_eq!(required_free_bytes(u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn live_bytes_excludes_free_pages() {
+        let extent = DatabaseExtent {
+            page_count: 100,
+            freelist_count: 40,
+            page_size: 4096,
+        };
+        assert_eq!(extent.live_bytes(), 60 * 4096);
+    }
+
+    #[test]
+    fn free_space_below_requirement_is_insufficient_disk_space() {
+        let error = ensure_free_space(Path::new("/db"), 1000, 1999).unwrap_err();
+        match error {
+            Error::InsufficientDiskSpace {
+                required_bytes,
+                available_bytes,
+                ..
+            } => {
+                assert_eq!(required_bytes, 2000);
+                assert_eq!(available_bytes, 1999);
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn free_space_equal_to_requirement_passes() {
+        ensure_free_space(Path::new("/db"), 1000, 2000).unwrap();
+    }
+}
