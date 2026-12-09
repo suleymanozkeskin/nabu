@@ -24,6 +24,7 @@ use crate::{
 use rusqlite::{params, Connection, OptionalExtension, Statement, TransactionBehavior};
 use serde::Serialize;
 use serde_json::Value;
+use sha2::Digest;
 use std::collections::HashSet;
 use std::path::Path;
 use std::str::FromStr;
@@ -226,6 +227,54 @@ impl<'conn> IndexedDocuments<'conn> {
     }
 }
 
+/// Every indexed `tool.result` event's `(tool, session_id,
+/// tool_invocation_id)`, as 128-bit SHA-256 prefixes. Read in one pass over
+/// `idx_events_tool_invocation`, so re-rendering many batch events needs no
+/// lookup per call: on a large store those random lookups made each batch
+/// event wait on disk reads. Gives the decisions [`uncovered_batch_calls`]
+/// gives while no event is added (the caller holds the index lock).
+struct TwinSet(HashSet<u128>);
+
+impl TwinSet {
+    fn load(conn: &Connection, db_path: &Path) -> Result<Self> {
+        let mut statement = conn
+            .prepare(
+                "SELECT tool, session_id, tool_invocation_id FROM events
+                   INDEXED BY idx_events_tool_invocation
+                  WHERE tool_invocation_id IS NOT NULL AND canonical_type = 'tool.result'",
+            )
+            .map_err(sqlite_error(db_path))?;
+        let mut rows = statement.query([]).map_err(sqlite_error(db_path))?;
+        let mut keys = HashSet::new();
+        while let Some(row) = rows.next().map_err(sqlite_error(db_path))? {
+            let tool: String = row.get(0).map_err(sqlite_error(db_path))?;
+            let session_id: String = row.get(1).map_err(sqlite_error(db_path))?;
+            let tool_use_id: String = row.get(2).map_err(sqlite_error(db_path))?;
+            keys.insert(twin_key(&tool, &session_id, &tool_use_id));
+        }
+        Ok(Self(keys))
+    }
+
+    /// The `tool_use_id`s of `calls` that no twin in the set carries.
+    fn uncovered(&self, tool: &str, session_id: &str, calls: &[Value]) -> HashSet<String> {
+        calls
+            .iter()
+            .filter_map(|call| string_field(call, "tool_use_id"))
+            .filter(|tool_use_id| !self.0.contains(&twin_key(tool, session_id, tool_use_id)))
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+/// 128-bit SHA-256 prefix of a twin's identity; the NUL separators keep
+/// `("a", "bc")` and `("ab", "c")` apart.
+fn twin_key(tool: &str, session_id: &str, tool_use_id: &str) -> u128 {
+    let digest = sha2::Sha256::digest(format!("{tool}\0{session_id}\0{tool_use_id}").as_bytes());
+    let mut prefix = [0u8; 16];
+    prefix.copy_from_slice(&digest[..16]);
+    u128::from_be_bytes(prefix)
+}
+
 /// One batch event indexed before stored render decisions.
 struct LegacyBatchEvent {
     id: i64,
@@ -249,6 +298,14 @@ pub(crate) fn rerender_legacy_batch_events(
     db_path: &Path,
 ) -> Result<BatchRerenderReport> {
     let ids = legacy_batch_event_ids(conn, db_path)?;
+    if ids.is_empty() {
+        return Ok(BatchRerenderReport {
+            events_rerendered: 0,
+            calls_kept: 0,
+            calls_covered_by_twin: 0,
+        });
+    }
+    let twins = TwinSet::load(conn, db_path)?;
     let mut report = BatchRerenderReport {
         events_rerendered: 0,
         calls_kept: 0,
@@ -260,7 +317,7 @@ pub(crate) fn rerender_legacy_batch_events(
             .map_err(sqlite_error(db_path))?;
         for event_id in chunk {
             let event = load_legacy_batch_event(&tx, db_path, *event_id)?;
-            match rerender_legacy_batch_event(&tx, db_path, &event)? {
+            match rerender_legacy_batch_event(&tx, db_path, &twins, &event)? {
                 LegacyRerender::Rerendered { kept, covered } => {
                     report.events_rerendered += 1;
                     report.calls_kept += kept;
@@ -325,6 +382,7 @@ enum LegacyRerender {
 fn rerender_legacy_batch_event(
     conn: &Connection,
     db_path: &Path,
+    twins: &TwinSet,
     event: &LegacyBatchEvent,
 ) -> Result<LegacyRerender> {
     let canonical_type = CanonicalType::from_str(&event.canonical_type)?;
@@ -335,8 +393,7 @@ fn rerender_legacy_batch_event(
     let Some(calls) = batch_tool_calls(&payload) else {
         return Ok(LegacyRerender::NotABatchPayload);
     };
-    let tool = Tool::from_str(&event.tool)?;
-    let full_calls = uncovered_batch_calls(conn, db_path, tool, &event.session_id, calls)?;
+    let full_calls = twins.uncovered(&event.tool, &event.session_id, calls);
     let covered = calls
         .iter()
         .filter(|call| string_field(call, "tool_use_id").is_some_and(|id| !full_calls.contains(id)))
@@ -429,5 +486,55 @@ fn sqlite_error(path: &Path) -> impl Fn(rusqlite::Error) -> Error + '_ {
     move |source| Error::Sqlite {
         path: path.to_path_buf(),
         source,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{index_once, ingest_hook_event, init_home, open_index};
+    use serde_json::json;
+
+    fn post_tool_use(session_id: &str, tool_use_id: &str) -> Value {
+        json!({
+            "session_id": session_id,
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Bash",
+            "tool_use_id": tool_use_id,
+            "tool_input": { "command": "echo twin" },
+            "tool_response": { "stdout": "twin output" }
+        })
+    }
+
+    #[test]
+    fn twin_set_decides_like_the_per_call_lookup() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        init_home(&home).unwrap();
+        ingest_hook_event(&home, Tool::Claude, post_tool_use("session-a", "toolu_a")).unwrap();
+        // Same id in another session: not a twin of a session-a batch.
+        ingest_hook_event(&home, Tool::Claude, post_tool_use("session-b", "toolu_c")).unwrap();
+        index_once(&home).unwrap();
+        let db_path = home.join("index").join("harness.db");
+        let conn = open_index(&db_path).unwrap();
+        let calls = vec![
+            json!({ "tool_use_id": "toolu_a" }),
+            json!({ "tool_use_id": "toolu_b" }),
+            json!({ "tool_use_id": "toolu_c" }),
+            json!({ "tool_name": "Read" }),
+        ];
+        let expected =
+            uncovered_batch_calls(&conn, &db_path, Tool::Claude, "session-a", &calls).unwrap();
+        assert_eq!(
+            expected,
+            HashSet::from(["toolu_b".to_string(), "toolu_c".to_string()])
+        );
+        let twins = TwinSet::load(&conn, &db_path).unwrap();
+        assert_eq!(twins.uncovered("claude", "session-a", &calls), expected);
+    }
+
+    #[test]
+    fn twin_key_separates_its_parts() {
+        assert_ne!(twin_key("a", "bc", "d"), twin_key("ab", "c", "d"));
     }
 }

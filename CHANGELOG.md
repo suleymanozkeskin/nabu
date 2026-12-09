@@ -5,6 +5,13 @@ in `docs/release-notes.md`.
 
 ## Unreleased
 
+- `nabu reclaim` decides which calls of an old batch event a twin covers from
+  one in-memory set of all `tool.result` twins (128-bit digests of tool,
+  session, and tool call id, read in one pass over
+  `idx_events_tool_invocation`), instead of one index lookup per call. On a
+  12 GB index the per-call lookups read random pages from disk and re-rendered
+  about 70,000 batch events per hour.
+
 ## 0.1.16
 
 - `nabu reclaim --seal-raw` seals raw streams before the free-space check of
