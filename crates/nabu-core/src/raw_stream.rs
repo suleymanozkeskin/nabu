@@ -199,6 +199,28 @@ pub(crate) fn logical_len(logical: &Path) -> Result<u64> {
     }
 }
 
+/// Bytes of the stream's current files on disk (plain file, or the named
+/// generation's sealed file and tail). A stream with no files has 0.
+pub(crate) fn raw_stream_physical_len(logical: &Path) -> Result<u64> {
+    let paths = RawStreamPaths::for_logical(logical)?;
+    let files = match read_layout(&paths)? {
+        RawLayout::Plain => vec![paths.logical.clone()],
+        RawLayout::Sealed(layout) => vec![
+            paths.sealed(layout.generation),
+            paths.tail(layout.generation),
+        ],
+    };
+    let mut total = 0;
+    for file in files {
+        match fs::metadata(&file) {
+            Ok(metadata) => total += metadata.len(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => return Err(Error::Io { path: file, source }),
+        }
+    }
+    Ok(total)
+}
+
 /// Checkpoint metadata of a stream. Plain: the file's metadata, as before.
 /// Sealed: an identity that every generation shares, the logical length, and
 /// the tail's modification time.

@@ -5,6 +5,12 @@ in `docs/release-notes.md`.
 
 ## Unreleased
 
+- `nabu reclaim --seal-raw` seals raw streams before the free-space check of
+  `VACUUM`, so that check counts the space sealing returned; on a nearly full
+  disk the seal can now run and make `VACUUM` possible. Each stream needs free
+  space of its current file sizes before it is sealed, else reclaim stops with
+  `InsufficientDiskSpace` before that stream changes.
+
 - Update rusqlite 0.32 -> 0.41 (libsqlite3-sys 0.39, bundled SQLite 3.54.1)
   for RUSTSEC-2026-0459: bundled SQLite before 3.54.0 can return uninitialized
   page-cache memory when it opens a database with a `-wal` file of another page

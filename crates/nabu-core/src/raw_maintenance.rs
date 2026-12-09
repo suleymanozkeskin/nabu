@@ -3,8 +3,8 @@
 //! lock, the lock every appender takes, so no capture write interleaves.
 
 use crate::{
-    canonical_raw_path, init_home, list_raw_streams, lock_raw_file, seal_raw_stream,
-    unseal_raw_stream, Result, SealOutcome, Tool, UnsealOutcome,
+    canonical_raw_path, init_home, list_raw_streams, lock_raw_file, raw_stream_physical_len,
+    seal_raw_stream, unseal_raw_stream, Error, Result, SealOutcome, Tool, UnsealOutcome,
 };
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -51,6 +51,11 @@ pub(crate) fn seal_all_raw_streams(home: &Path) -> Result<RawSealReport> {
     let (mut sealed, mut unchanged, mut frames, mut bytes) = (0, 0, 0, 0);
     for stream in all_raw_streams(home)? {
         let _raw_lock = lock_raw_file(&stream)?;
+        let available = fs2::available_space(&raw_dir).map_err(|source| Error::Io {
+            path: raw_dir.clone(),
+            source,
+        })?;
+        ensure_seal_space(&stream, raw_stream_physical_len(&stream)?, available)?;
         match seal_raw_stream(&stream)? {
             SealOutcome::NothingToSeal => unchanged += 1,
             SealOutcome::Sealed {
@@ -118,10 +123,44 @@ pub fn unseal_raw(home: &Path, scope: UnsealScope) -> Result<UnsealReport> {
     })
 }
 
+/// Pure space rule of one seal: the new generation is complete before the
+/// old files are deleted, and in the worst case (no compression) it is as
+/// large as the stream's current files. Fails with
+/// [`Error::InsufficientDiskSpace`] before the stream changes.
+fn ensure_seal_space(stream: &Path, current_file_bytes: u64, available_bytes: u64) -> Result<()> {
+    match available_bytes >= current_file_bytes {
+        true => Ok(()),
+        false => Err(Error::InsufficientDiskSpace {
+            path: stream.to_path_buf(),
+            required_bytes: current_file_bytes,
+            available_bytes,
+        }),
+    }
+}
+
 fn all_raw_streams(home: &Path) -> Result<Vec<PathBuf>> {
     let mut streams = Vec::new();
     for tool in Tool::all() {
         streams.extend(list_raw_streams(&home.join("raw").join(tool.as_str()))?);
     }
     Ok(streams)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seal_space_rule_needs_the_current_file_bytes() {
+        let stream = Path::new("/home/raw/claude/claude_s.jsonl");
+        assert!(ensure_seal_space(stream, 100, 100).is_ok());
+        assert!(matches!(
+            ensure_seal_space(stream, 100, 99),
+            Err(Error::InsufficientDiskSpace {
+                required_bytes: 100,
+                available_bytes: 99,
+                ..
+            })
+        ));
+    }
 }
