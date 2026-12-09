@@ -5,6 +5,8 @@ in `docs/release-notes.md`.
 
 ## Unreleased
 
+## 0.1.14
+
 - Index a Claude `PostToolBatch` event from its calls. A call whose
   `tool_use_id` an indexed `tool.result` event (its own `PostToolUse`)
   already carries contributes only its tool name; every other call keeps its
