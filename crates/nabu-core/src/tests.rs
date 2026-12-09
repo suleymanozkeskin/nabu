@@ -7044,3 +7044,218 @@ fn reclaim_compacts_sidecars_and_removes_orphans_and_version_1_files() {
         ingest_hook_event(&home, Tool::Claude, claude_prompt_payload("compact-me", 3)).unwrap();
     assert!(!again.appended);
 }
+
+const BATCH_SESSION: &str = "batch-twin-session";
+
+fn claude_tool_call(tool_use_id: &str, output_marker: &str) -> Value {
+    json!({
+        "tool_use_id": tool_use_id,
+        "tool_name": "Bash",
+        "tool_input": { "command": format!("echo {output_marker}") },
+        "tool_response": { "stdout": output_marker }
+    })
+}
+
+fn claude_post_tool_use(tool_use_id: &str, output_marker: &str) -> Value {
+    let mut payload = claude_tool_call(tool_use_id, output_marker);
+    payload["session_id"] = json!(BATCH_SESSION);
+    payload["hook_event_name"] = json!("PostToolUse");
+    payload
+}
+
+fn claude_post_tool_batch(calls: Vec<Value>) -> Value {
+    json!({
+        "session_id": BATCH_SESSION,
+        "hook_event_name": "PostToolBatch",
+        "tool_calls": calls
+    })
+}
+
+/// FTS rowids matching `term`, straight from the contentless index: a row
+/// deleted with wrong values would still match.
+fn fts_rowids(home: &Path, term: &str) -> Vec<i64> {
+    let conn = Connection::open(home.join("index").join("harness.db")).unwrap();
+    let mut statement = conn
+        .prepare("SELECT rowid FROM events_fts WHERE events_fts MATCH ?1 ORDER BY rowid")
+        .unwrap();
+    let rowids = statement
+        .query_map([term], |row| row.get::<_, i64>(0))
+        .unwrap()
+        .map(|row| row.unwrap())
+        .collect();
+    rowids
+}
+
+fn event_id_of(home: &Path, source_event_type: &str) -> i64 {
+    Connection::open(home.join("index").join("harness.db"))
+        .unwrap()
+        .query_row(
+            "SELECT id FROM events WHERE source_event_type = ?1",
+            [source_event_type],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+/// A home with a PostToolUse twin of call `toolu_a` and a batch of calls
+/// `toolu_a` (covered) and `toolu_b` (no twin), indexed.
+fn home_with_indexed_batch() -> (tempfile::TempDir, std::path::PathBuf) {
+    let temp = tempdir().unwrap();
+    let home = temp.path().join("home");
+    init_home(&home).unwrap();
+    ingest_hook_event(
+        &home,
+        Tool::Claude,
+        claude_post_tool_use("toolu_a", "alphatwinmarker"),
+    )
+    .unwrap();
+    ingest_hook_event(
+        &home,
+        Tool::Claude,
+        claude_post_tool_batch(vec![
+            claude_tool_call("toolu_a", "alphatwinmarker"),
+            claude_tool_call("toolu_b", "bravobatchmarker"),
+        ]),
+    )
+    .unwrap();
+    index_once(&home).unwrap();
+    (temp, home)
+}
+
+#[test]
+fn batch_document_keeps_uncovered_calls_in_full_and_names_covered_ones() {
+    let payload = claude_post_tool_batch(vec![
+        claude_tool_call("toolu_a", "alphatwinmarker"),
+        claude_tool_call("toolu_b", "bravobatchmarker"),
+        json!({ "tool_name": "Read", "tool_response": { "stdout": "charlienoidmarker" } }),
+    ]);
+    let full_calls = std::collections::HashSet::from(["toolu_b".to_string()]);
+    let document = crate::batch_search_document(&payload, &full_calls);
+    assert!(!document.tool_output.contains("alphatwinmarker"));
+    assert!(document.tool_output.contains("bravobatchmarker"));
+    assert!(document.tool_output.contains("charlienoidmarker"));
+    assert!(document.tool_intent.contains("Bash"));
+    assert_eq!(
+        crate::batch_search_document(&payload, &full_calls),
+        document
+    );
+}
+
+#[test]
+fn indexed_batch_drops_output_its_twin_holds() {
+    let (_temp, home) = home_with_indexed_batch();
+    let twin = event_id_of(&home, "PostToolUse");
+    let batch = event_id_of(&home, "PostToolBatch");
+    assert_eq!(fts_rowids(&home, "alphatwinmarker"), vec![twin]);
+    assert_eq!(fts_rowids(&home, "bravobatchmarker"), vec![batch]);
+    let stored: Vec<String> = Connection::open(home.join("index").join("harness.db"))
+        .unwrap()
+        .prepare("SELECT tool_use_id FROM batch_render_calls WHERE event_id = ?1")
+        .unwrap()
+        .query_map([batch], |row| row.get(0))
+        .unwrap()
+        .map(|row| row.unwrap())
+        .collect();
+    assert_eq!(stored, vec!["toolu_b".to_string()]);
+}
+
+#[test]
+fn purge_deletes_filtered_batch_rows_exactly() {
+    let (_temp, home) = home_with_indexed_batch();
+    purge_session(&home, Tool::Claude, BATCH_SESSION).unwrap();
+    assert!(fts_rowids(&home, "alphatwinmarker").is_empty());
+    assert!(fts_rowids(&home, "bravobatchmarker").is_empty());
+}
+
+#[test]
+fn fts_rebuild_renders_batches_through_their_stored_decision() {
+    let (_temp, home) = home_with_indexed_batch();
+    let twin = event_id_of(&home, "PostToolUse");
+    let batch = event_id_of(&home, "PostToolBatch");
+    let db_path = home.join("index").join("harness.db");
+    Connection::open(&db_path)
+        .unwrap()
+        .execute_batch("DROP TABLE events_fts;")
+        .unwrap();
+    drop(crate::open_index(&db_path).unwrap());
+    assert_eq!(fts_rowids(&home, "alphatwinmarker"), vec![twin]);
+    assert_eq!(fts_rowids(&home, "bravobatchmarker"), vec![batch]);
+}
+
+/// Turn the batch of [`home_with_indexed_batch`] into a row indexed before
+/// stored decisions: FTS row and searchable_text from search_document_for_event,
+/// no batch_renders row.
+fn make_batch_legacy(home: &Path) {
+    let db_path = home.join("index").join("harness.db");
+    let conn = Connection::open(&db_path).unwrap();
+    let (id, raw_file, raw_line, raw_offset): (i64, String, i64, Option<i64>) = conn
+        .query_row(
+            "SELECT id, raw_file, raw_line, raw_offset FROM events WHERE source_event_type = 'PostToolBatch'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    let payload = crate::payload_for_raw_pointer(&raw_file, raw_line, raw_offset).unwrap();
+    let filtered = crate::batch_search_document(
+        &payload,
+        &std::collections::HashSet::from(["toolu_b".to_string()]),
+    );
+    let legacy = search_document_for_event(CanonicalType::ToolResult, &payload);
+    let fts = |command: &str, document: &crate::SearchDocument| {
+        conn.execute(
+            &format!(
+                "INSERT INTO events_fts(events_fts, rowid, user_text, assistant_text, tool_intent, tool_output, metadata_text, tool, session_id, canonical_type, raw_file, raw_line, raw_offset)
+                 VALUES ({command}, ?1, ?2, ?3, ?4, ?5, ?6, 'claude', ?7, 'tool.result', ?8, ?9, ?10)"
+            ),
+            rusqlite::params![
+                id,
+                &document.user_text,
+                &document.assistant_text,
+                &document.tool_intent,
+                &document.tool_output,
+                &document.metadata_text,
+                BATCH_SESSION,
+                &raw_file,
+                raw_line,
+                raw_offset,
+            ],
+        )
+        .unwrap();
+    };
+    fts("'delete'", &filtered);
+    fts("NULL", &legacy);
+    conn.execute(
+        "UPDATE events SET searchable_text = ?2 WHERE id = ?1",
+        rusqlite::params![id, legacy.render()],
+    )
+    .unwrap();
+    conn.execute("DELETE FROM batch_renders WHERE event_id = ?1", [id])
+        .unwrap();
+}
+
+#[test]
+fn reclaim_renders_legacy_batch_events_again_and_purge_stays_exact() {
+    let (_temp, home) = home_with_indexed_batch();
+    make_batch_legacy(&home);
+    let twin = event_id_of(&home, "PostToolUse");
+    let batch = event_id_of(&home, "PostToolBatch");
+    assert_eq!(fts_rowids(&home, "alphatwinmarker"), vec![twin, batch]);
+
+    let report = reclaim_index(&home).unwrap().batch_rerender;
+
+    assert_eq!(report.events_rerendered, 1);
+    assert_eq!(report.calls_kept, 1);
+    assert_eq!(report.calls_covered_by_twin, 1);
+    assert_eq!(fts_rowids(&home, "alphatwinmarker"), vec![twin]);
+    assert_eq!(fts_rowids(&home, "bravobatchmarker"), vec![batch]);
+    assert_eq!(
+        reclaim_index(&home)
+            .unwrap()
+            .batch_rerender
+            .events_rerendered,
+        0
+    );
+    purge_session(&home, Tool::Claude, BATCH_SESSION).unwrap();
+    assert!(fts_rowids(&home, "alphatwinmarker").is_empty());
+    assert!(fts_rowids(&home, "bravobatchmarker").is_empty());
+}

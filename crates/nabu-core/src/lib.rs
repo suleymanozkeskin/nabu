@@ -117,6 +117,12 @@ pub use options::{
 mod purge;
 pub use purge::{purge_all, purge_before, purge_session};
 
+mod batch_render;
+pub use batch_render::BatchRerenderReport;
+pub(crate) use batch_render::{
+    batch_search_document, batch_tool_calls, record_batch_render, rerender_legacy_batch_events,
+    uncovered_batch_calls, IndexedDocuments,
+};
 mod reclaim;
 pub use reclaim::{reclaim_index, DedupeCompactionReport, ReclaimReport, VectorStagingOutcome};
 

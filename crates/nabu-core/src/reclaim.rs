@@ -10,6 +10,7 @@ use crate::{
     chmod, compact_dedupe_sidecar, init_home, list_dedupe_sidecar_bases, lock_raw_file, open_index,
     remove_dedupe_sidecar_base, Error, Result, SidecarCompaction, Tool,
 };
+use crate::{rerender_legacy_batch_events, BatchRerenderReport};
 use fs2::FileExt;
 use rusqlite::Connection;
 use serde::Serialize;
@@ -47,6 +48,7 @@ pub struct ReclaimReport {
     pub database_bytes_after: u64,
     pub vector_staging: VectorStagingOutcome,
     pub dedupe: DedupeCompactionReport,
+    pub batch_rerender: BatchRerenderReport,
 }
 
 /// What reclaim did to the dedupe sidecars in `spool/dedupe`.
@@ -89,6 +91,8 @@ struct DatabaseExtent {
 /// - Opens the index, which applies pending migrations.
 /// - Fails with [`Error::InsufficientDiskSpace`] when the volume holds less
 ///   than twice the live database size. Nothing has changed at that point.
+/// - Renders every Claude batch event indexed before stored render decisions
+///   again from its calls (see `batch_render`), in chunked transactions.
 /// - Compacts every dedupe sidecar under its raw file's lock: rewrites it at
 ///   the bucket count that fits its size, rebuilds a stale one from raw,
 ///   deletes version 1 `.keys`/`.offsets` files and orphaned sidecars.
@@ -105,7 +109,7 @@ pub fn reclaim_index(home: &Path) -> Result<ReclaimReport> {
     let _lock = lock_index_exclusive(&index_dir.join(".index.lock"))?;
 
     let db_path = index_dir.join("harness.db");
-    let conn = open_index(&db_path)?;
+    let mut conn = open_index(&db_path)?;
     checkpoint_truncate(&conn, &db_path)?;
     let database_bytes_before = file_len(&db_path)?;
 
@@ -116,6 +120,7 @@ pub fn reclaim_index(home: &Path) -> Result<ReclaimReport> {
     })?;
     ensure_free_space(&db_path, extent.live_bytes(), available_bytes)?;
     let dedupe = compact_dedupe_sidecars(home)?;
+    let batch_rerender = rerender_legacy_batch_events(&mut conn, &db_path)?;
     point_temp_files_at(&conn, &db_path, &index_dir)?;
 
     let vector_staging = clear_vector_staging(&conn, &db_path)?;
@@ -132,6 +137,7 @@ pub fn reclaim_index(home: &Path) -> Result<ReclaimReport> {
         database_bytes_after: file_len(&db_path)?,
         vector_staging,
         dedupe,
+        batch_rerender,
     })
 }
 

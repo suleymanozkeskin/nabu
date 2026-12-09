@@ -658,10 +658,11 @@ Rewrites `index/harness.db` without its free pages. Steps, in order:
 2. Opens the index, which applies pending schema migrations.
 3. Checks free disk space: the volume of `index/` must have at least twice the live database size free, because `VACUUM` writes a temporary copy and a write-ahead log of that size. When it has less, `reclaim` exits with an error that states both numbers, and changes nothing. A full disk would also stop raw capture.
 4. Compacts the dedupe sidecars in `spool/dedupe`: each raw file's sidecar is rewritten at the bucket count that fits its size (1 to 256 files), under that raw file's lock; a stale sidecar is rebuilt from raw; sidecars whose raw file is gone and version 1 `.keys`/`.offsets` files are deleted.
-5. In a build without the `semantic` feature, deletes the rows of `vector_units` and `vector_unit_texts`. These tables stage text for embeddings, and only a semantic build reads them. A semantic build keeps them.
-6. Runs the FTS5 `optimize` command, `VACUUM`, and a truncating WAL checkpoint.
+5. Renders Claude `PostToolBatch` events indexed by versions before 0.1.14 again from their calls: a call whose output its own `PostToolUse` event already holds keeps only its tool name in the batch row. Runs in transactions of 1,000 events; an interrupted run continues with the rest on the next run.
+6. In a build without the `semantic` feature, deletes the rows of `vector_units` and `vector_unit_texts`. These tables stage text for embeddings, and only a semantic build reads them. A semantic build keeps them.
+7. Runs the FTS5 `optimize` command, `VACUUM`, and a truncating WAL checkpoint.
 
-The report states the database size before and after, what happened to the vector staging rows, and the sidecar counts with the `spool/dedupe` disk use before and after. Raw files, blobs, and checkpoints are not touched. `reclaim` can run again at any time; on a database without free pages it only rewrites the file.
+The report states the database size before and after, what happened to the vector staging rows, the batch events rendered again, and the sidecar counts with the `spool/dedupe` disk use before and after. Raw files, blobs, and checkpoints are not touched. `reclaim` can run again at any time; on a database without free pages it only rewrites the file.
 
 ### `nabu bench` — micro-benchmark ingest and search
 

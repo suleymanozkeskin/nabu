@@ -5,6 +5,19 @@ in `docs/release-notes.md`.
 
 ## Unreleased
 
+- Index a Claude `PostToolBatch` event from its calls. A call whose
+  `tool_use_id` an indexed `tool.result` event (its own `PostToolUse`)
+  already carries contributes only its tool name; every other call keeps its
+  full document. Raw capture keeps every batch line as it is. The decision is
+  stored per event (`batch_renders`, `batch_render_calls`), so purge and FTS
+  rebuild delete and write exactly the rows the index wrote. A new partial
+  index `idx_events_tool_invocation` serves the twin lookup. Schema setup runs
+  once on the first command of this version (generation 3) to create them.
+
+- `nabu reclaim` renders batch events indexed by earlier versions again in
+  the same way, in transactions of 1,000 events, and reports how many calls
+  stayed and how many a twin covers.
+
 ## 0.1.13
 
 - Size the dedupe sidecar of each raw file to its content. A sidecar now has

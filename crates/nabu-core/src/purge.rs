@@ -1,11 +1,12 @@
 //! Store purge operations: per-session, time-windowed, and full-store removal,
 //! with the closed artifact allowlist and symlink-safe (no-follow) deletion.
 
+use crate::IndexedDocuments;
 use crate::{
     canonical_raw_path, chmod, directory_size, init_home, normalize_date_or_duration, open_index,
     payload_for_raw_pointer, recalculate_all_session_counts, remove_dedupe_sidecar_for_raw_file,
-    search_document_for_event, table_exists, CanonicalType, Error, EventEnvelope, PurgeAction,
-    PurgeAllArtifact, PurgeAllOptions, PurgeAllReport, PurgeReport, PurgeTier, Result, Tool,
+    table_exists, CanonicalType, Error, EventEnvelope, PurgeAction, PurgeAllArtifact,
+    PurgeAllOptions, PurgeAllReport, PurgeReport, PurgeTier, Result, Tool,
 };
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, params_from_iter, Transaction};
@@ -586,6 +587,7 @@ fn delete_indexed_events(
         fts_rows
     };
 
+    let mut documents = IndexedDocuments::new(&tx, &db_path)?;
     for (
         event_id,
         payload_json,
@@ -602,7 +604,9 @@ fn delete_indexed_events(
             Some(payload_json) => serde_json::from_str(payload_json)?,
             None => payload_for_raw_pointer(raw_file, *raw_line, *raw_offset)?,
         };
-        let search_document = search_document_for_event(canonical_type_value, &payload);
+        // The document the FTS row was inserted with: batch events render
+        // through their stored decision.
+        let search_document = documents.document(*event_id, canonical_type_value, &payload)?;
         tx.execute(
             "INSERT INTO events_fts(events_fts, rowid, user_text, assistant_text, tool_intent, tool_output, metadata_text, tool, session_id, canonical_type, raw_file, raw_line, raw_offset)
              VALUES ('delete', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
@@ -626,6 +630,9 @@ fn delete_indexed_events(
             source,
         })?;
     }
+
+    // Its prepared statements borrow the transaction, which commits below.
+    drop(documents);
 
     let mut delete_sql = String::from("DELETE FROM events WHERE ");
     delete_sql.push_str(predicate);

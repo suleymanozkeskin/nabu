@@ -133,6 +133,26 @@ CREATE TABLE IF NOT EXISTS event_files (
   FOREIGN KEY (file_id) REFERENCES files(id) ON DELETE CASCADE
 );
 
+-- Claude PostToolBatch events rendered from their calls (batch_render.rs).
+-- A batch event listed here was indexed with only the calls in
+-- batch_render_calls in full; its other calls contributed their tool name.
+-- A batch event not listed was indexed with search_document_for_event.
+CREATE TABLE IF NOT EXISTS batch_renders (
+  event_id INTEGER PRIMARY KEY,
+  FOREIGN KEY (event_id) REFERENCES events(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS batch_render_calls (
+  event_id INTEGER NOT NULL,
+  tool_use_id TEXT NOT NULL,
+  PRIMARY KEY (event_id, tool_use_id),
+  FOREIGN KEY (event_id) REFERENCES batch_renders(event_id) ON DELETE CASCADE
+);
+
+-- Twin lookup of batch calls: tool.result events by their tool_use_id.
+CREATE INDEX IF NOT EXISTS idx_events_tool_invocation
+  ON events(tool_invocation_id) WHERE tool_invocation_id IS NOT NULL;
+
 CREATE TABLE IF NOT EXISTS event_refs (
   event_id INTEGER NOT NULL,
   ref_kind TEXT NOT NULL CHECK (ref_kind IN ('pr', 'commit')),
