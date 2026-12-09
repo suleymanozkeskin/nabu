@@ -5,6 +5,8 @@ in `docs/release-notes.md`.
 
 ## Unreleased
 
+## 0.1.15
+
 - Add sealed raw streams. `nabu reclaim --seal-raw` compresses the complete
   1 MiB frames of every raw stream into the zstd seekable format (zstd level 3,
   a content checksum per frame) and keeps the rest as a plain tail that hooks
