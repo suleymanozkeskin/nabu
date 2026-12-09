@@ -5,6 +5,12 @@ in `docs/release-notes.md`.
 
 ## Unreleased
 
+- `nabu reclaim --seal-raw` seals raw streams before the free-space check of
+  `VACUUM`, so that check counts the space sealing returned; on a nearly full
+  disk the seal can now run and make `VACUUM` possible. Each stream needs free
+  space of its current file sizes before it is sealed, else reclaim stops with
+  `InsufficientDiskSpace` before that stream changes.
+
 ## 0.1.15
 
 - Add sealed raw streams. `nabu reclaim --seal-raw` compresses the complete

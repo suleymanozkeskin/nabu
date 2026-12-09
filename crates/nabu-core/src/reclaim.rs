@@ -105,7 +105,9 @@ struct DatabaseExtent {
 /// - Runs the FTS `optimize` command, `VACUUM`, and a truncating checkpoint.
 ///
 /// Raw files change only with [`RawSealing::Seal`]: every stream's complete
-/// frames are compressed under its raw file lock, before the index steps.
+/// frames are compressed under its raw file lock, first of all steps, so the
+/// free-space rule of `VACUUM` counts the space sealing returned. When that
+/// rule then fails, the sealed streams stay sealed and nothing else changed.
 /// Blobs and captured events are not touched. After a failure past the space
 /// check, the steps before it may be applied while `VACUUM` did not run; the
 /// index and the raw streams stay valid. Safe to run again.
@@ -124,16 +126,19 @@ pub fn reclaim_index_with(home: &Path, sealing: RawSealing) -> Result<ReclaimRep
     checkpoint_truncate(&conn, &db_path)?;
     let database_bytes_before = file_len(&db_path)?;
 
+    // Sealing first: it frees the most space, and each stream checks the
+    // space its own new generation needs. The VACUUM rule below then sees
+    // the space sealing returned.
+    let raw_seal = match sealing {
+        RawSealing::Keep => RawSealOutcome::NotRequested,
+        RawSealing::Seal => RawSealOutcome::Sealed(seal_all_raw_streams(home)?),
+    };
     let extent = read_extent(&conn, &db_path)?;
     let available_bytes = fs2::available_space(&index_dir).map_err(|source| Error::Io {
         path: index_dir.clone(),
         source,
     })?;
     ensure_free_space(&db_path, extent.live_bytes(), available_bytes)?;
-    let raw_seal = match sealing {
-        RawSealing::Keep => RawSealOutcome::NotRequested,
-        RawSealing::Seal => RawSealOutcome::Sealed(seal_all_raw_streams(home)?),
-    };
     let dedupe = compact_dedupe_sidecars(home)?;
     let batch_rerender = rerender_legacy_batch_events(&mut conn, &db_path)?;
     point_temp_files_at(&conn, &db_path, &index_dir)?;
