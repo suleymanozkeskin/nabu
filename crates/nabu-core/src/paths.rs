@@ -101,16 +101,47 @@ pub(crate) fn chmod(_path: &Path, _mode: u32) -> Result<()> {
     Ok(())
 }
 
+/// Set `mode` on `path` when the file exists. One `chmod` call: a file that
+/// another process deletes at the same moment counts as absent. SQLite removes
+/// `harness.db-wal` and `harness.db-shm` when its last connection closes, so a
+/// separate existence check followed by `chmod` failed with `NotFound` when
+/// that delete landed in between.
 pub(crate) fn set_if_exists(path: &Path, mode: u32) -> Result<()> {
-    if path.exists() {
-        chmod(path, mode)?;
+    use std::os::unix::fs::PermissionsExt;
+
+    match fs::set_permissions(path, fs::Permissions::from_mode(mode)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(Error::Io {
+            path: path.to_path_buf(),
+            source,
+        }),
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_if_exists_treats_a_missing_file_as_nothing_to_do() {
+        let temp = tempfile::tempdir().unwrap();
+        set_if_exists(&temp.path().join("harness.db-shm"), 0o600).unwrap();
+    }
+
+    #[test]
+    fn set_if_exists_sets_the_mode_of_an_existing_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("harness.db-wal");
+        fs::write(&path, b"").unwrap();
+        set_if_exists(&path, 0o600).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
 
     #[test]
     fn canonical_raw_path_uses_tool_and_sanitized_session_id() {
