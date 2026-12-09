@@ -78,6 +78,10 @@ pub struct DedupeCompactionReport {
 /// `<base>.buckets` directory of files.
 const DEDUPE_DIR_DEPTH: u32 = 1;
 
+/// Serializes the use of SQLite's process-wide `temp_store_directory` (set by
+/// `point_temp_files_at`, used by `VACUUM`) across reclaims in one process.
+static TEMP_STORE_DIRECTORY_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Page counts and page size read from the open database.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DatabaseExtent {
@@ -141,6 +145,12 @@ pub fn reclaim_index_with(home: &Path, sealing: RawSealing) -> Result<ReclaimRep
     ensure_free_space(&db_path, extent.live_bytes(), available_bytes)?;
     let dedupe = compact_dedupe_sidecars(home)?;
     let batch_rerender = rerender_legacy_batch_events(&mut conn, &db_path)?;
+    // temp_store_directory is one SQLite setting for the whole process: hold
+    // the guard from setting it until VACUUM has used it, so a second reclaim
+    // in the same process cannot change it in between.
+    let _temp_directory = TEMP_STORE_DIRECTORY_GUARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     point_temp_files_at(&conn, &db_path, &index_dir)?;
 
     let vector_staging = clear_vector_staging(&conn, &db_path)?;
@@ -468,6 +478,9 @@ mod tests {
         let (_temp, home) = home_with_index();
         let db_path = home.join("index").join("harness.db");
         let conn = open_index(&db_path).unwrap();
+        let _temp_directory = TEMP_STORE_DIRECTORY_GUARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         point_temp_files_at(&conn, &db_path, &home.join("index")).unwrap();
     }
 
