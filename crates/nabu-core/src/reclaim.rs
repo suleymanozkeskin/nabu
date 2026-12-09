@@ -317,8 +317,15 @@ fn checkpoint_truncate(conn: &Connection, db_path: &Path) -> Result<()> {
 
 fn read_extent(conn: &Connection, db_path: &Path) -> Result<DatabaseExtent> {
     let read = |pragma: &str| -> Result<u64> {
-        conn.query_row(&format!("PRAGMA {pragma}"), [], |row| row.get::<_, u64>(0))
-            .map_err(sqlite_error(db_path))
+        let value = conn
+            .query_row(&format!("PRAGMA {pragma}"), [], |row| row.get::<_, i64>(0))
+            .map_err(sqlite_error(db_path))?;
+        u64::try_from(value).map_err(|_| {
+            Error::Validation(format!(
+                "PRAGMA {pragma} of {} returned {value}",
+                db_path.display()
+            ))
+        })
     };
     Ok(DatabaseExtent {
         page_count: read("page_count")?,

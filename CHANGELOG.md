@@ -5,6 +5,11 @@ in `docs/release-notes.md`.
 
 ## Unreleased
 
+- Update rusqlite 0.32 -> 0.41 (libsqlite3-sys 0.39, bundled SQLite 3.54.1)
+  for RUSTSEC-2026-0459: bundled SQLite before 3.54.0 can return uninitialized
+  page-cache memory when it opens a database with a `-wal` file of another page
+  size. The minimum Rust version is now 1.89.
+
 ## 0.1.15
 
 - Add sealed raw streams. `nabu reclaim --seal-raw` compresses the complete
