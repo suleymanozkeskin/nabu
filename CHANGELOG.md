@@ -5,6 +5,22 @@ in `docs/release-notes.md`.
 
 ## Unreleased
 
+- Hook-started `index --once --single-flight` passes take the index lock
+  before schema setup, and exit with `skipped` at once when another pass, a
+  migration, or `nabu reclaim` holds it. In 0.1.11 each pass first waited for
+  the schema setup lock, so during a long migration or reclaim one waiting
+  process piled up per hook event.
+
+- Schema setup on a current store only reads `PRAGMA user_version` (now 2):
+  it takes no lock and writes nothing, so it never waits for an index pass or
+  `VACUUM`. A store that needs setup takes `index/.init.lock` and waits for it
+  at most 30 seconds; after that the command fails with `INDEX_UNAVAILABLE`
+  (`IndexBusy`) and changes nothing.
+
+- Migrations 5 to 7 run only in schema setup (`init_home`), not when a read
+  path opens the index, so a search or MCP request never starts a migration
+  that takes minutes.
+
 ## 0.1.11
 
 - Store message text in `messages` only for user messages. The other roles

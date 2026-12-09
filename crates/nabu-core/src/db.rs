@@ -13,6 +13,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction};
 use std::fs::{File, OpenOptions};
 use std::path::Path;
 use std::str::FromStr;
+use std::time::{Duration, Instant};
 
 pub(crate) const EVENTS_FTS_SCHEMA: &str = r#"
 CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(
@@ -125,27 +126,94 @@ fn is_sqlite_busy(error: &rusqlite::Error) -> bool {
     )
 }
 
-/// File next to `harness.db` whose exclusive lock serializes
-/// [`initialize_database`] across processes.
+/// File next to `harness.db` whose exclusive lock serializes the schema
+/// setup of [`initialize_database`] across processes.
 const INIT_LOCK_FILE_NAME: &str = ".init.lock";
+
+/// Longest time [`initialize_database`] waits for another process's schema
+/// setup, for example the first-open migration of a large store. Equal to the
+/// SQLite busy timeout: a caller waits as long for setup as for a write.
+const INIT_LOCK_WAIT: Duration = Duration::from_millis(INDEX_BUSY_TIMEOUT_MS as u64);
+
+/// Interval between attempts to take the init lock.
+const INIT_LOCK_POLL: Duration = Duration::from_millis(100);
+
+/// `PRAGMA user_version` that [`initialize_database`] writes as its last step.
+/// A store with this value has every setup step of this version, so later
+/// calls only read it. Raise it when a setup step is added that existing
+/// stores must run. Versions before 0.1.12 wrote 1.
+pub(crate) const SCHEMA_GENERATION: i64 = 2;
 
 /// Create or upgrade the schema of the database at `path`.
 ///
-/// Holds an exclusive lock on [`INIT_LOCK_FILE_NAME`] for the whole run, so
-/// processes that start on the same home at once (a Codex `Stop` hook starts
-/// `index --once` and a rollout import together) run it one after another.
-/// Without the lock their schema and migration writes interleave, and SQLite
-/// answers one of them with an immediate `database is locked` instead of
-/// waiting. Callers run it before they open any other connection to the
-/// database, so the file lock cannot wait on a SQLite lock of the same process.
+/// A store whose `user_version` is [`SCHEMA_GENERATION`] needs no setup: the
+/// call reads that value and does not take the init lock or write, so it never
+/// waits for another writer. Otherwise it takes the exclusive init lock
+/// ([`INIT_LOCK_FILE_NAME`]), waits for it at most [`INIT_LOCK_WAIT`], and runs
+/// the full setup. Processes that start on one home at once (a Codex `Stop`
+/// hook starts `index --once` and a rollout import together) then run the
+/// setup one after another: interleaved schema writes made SQLite answer one of
+/// them with an immediate `database is locked`.
+///
+/// Fails with [`Error::IndexBusy`] when another process holds the init lock
+/// longer than [`INIT_LOCK_WAIT`]; nothing was changed. Callers run it before
+/// they open another connection to the database, so the file lock cannot wait
+/// on a SQLite lock of the same process.
 pub(crate) fn initialize_database(path: &Path) -> Result<()> {
-    let _init_lock = lock_initialization(path)?;
+    initialize_database_with_lock_wait(path, INIT_LOCK_WAIT)
+}
+
+/// [`initialize_database`] with the init lock wait as a parameter.
+fn initialize_database_with_lock_wait(path: &Path, lock_wait: Duration) -> Result<()> {
+    if store_is_current(path)? {
+        return finish_current_store(path);
+    }
+    let _init_lock = lock_initialization(path, lock_wait)?;
+    if store_is_current(path)? {
+        return finish_current_store(path);
+    }
     initialize_database_locked(path)
 }
 
-/// Open the init lock file next to `db_path` and wait for its exclusive lock.
-/// The lock is released when the returned file drops.
-fn lock_initialization(db_path: &Path) -> Result<File> {
+/// Whether the database at `path` exists and its `user_version` is
+/// [`SCHEMA_GENERATION`]. Reads only; a missing file is not current.
+fn store_is_current(path: &Path) -> Result<bool> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    let conn = Connection::open(path).map_err(sqlite_error(path))?;
+    conn.busy_timeout(Duration::from_millis(INDEX_BUSY_TIMEOUT_MS as u64))
+        .map_err(sqlite_error(path))?;
+    let user_version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(sqlite_error(path))?;
+    Ok(user_version == SCHEMA_GENERATION)
+}
+
+/// The steps a current store still runs: the vector schema, which depends on
+/// the build (a store set up by a build without `semantic` has no vector
+/// tables), and the file modes. Neither writes to a store that has them.
+fn finish_current_store(path: &Path) -> Result<()> {
+    register_semantic_extension_if_enabled();
+    let conn = Connection::open(path).map_err(sqlite_error(path))?;
+    configure_index_connection(&conn, path)?;
+    ensure_semantic_vector_schema(&conn, path)?;
+    drop(conn);
+    restrict_database_file_modes(path)
+}
+
+/// Set mode 0600 on `harness.db` and its WAL and shared-memory files.
+fn restrict_database_file_modes(path: &Path) -> Result<()> {
+    chmod(path, 0o600)?;
+    set_if_exists(&path.with_file_name("harness.db-wal"), 0o600)?;
+    set_if_exists(&path.with_file_name("harness.db-shm"), 0o600)
+}
+
+/// Open the init lock file next to `db_path` and take its exclusive lock,
+/// trying every [`INIT_LOCK_POLL`] for at most `lock_wait`. The lock is
+/// released when the returned file drops. Fails with [`Error::IndexBusy`]
+/// when the wait ends without the lock.
+fn lock_initialization(db_path: &Path, lock_wait: Duration) -> Result<File> {
     let lock_path = db_path.with_file_name(INIT_LOCK_FILE_NAME);
     let io_error = |source| Error::Io {
         path: lock_path.clone(),
@@ -160,8 +228,23 @@ fn lock_initialization(db_path: &Path) -> Result<File> {
         .open(&lock_path)
         .map_err(io_error)?;
     chmod(&lock_path, 0o600)?;
-    lock_file.lock_exclusive().map_err(io_error)?;
-    Ok(lock_file)
+    let started = Instant::now();
+    loop {
+        match lock_file.try_lock_exclusive() {
+            Ok(()) => return Ok(lock_file),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                let waited = started.elapsed();
+                if waited >= lock_wait {
+                    return Err(Error::IndexBusy {
+                        path: lock_path,
+                        waited,
+                    });
+                }
+                std::thread::sleep(INIT_LOCK_POLL.min(lock_wait - waited));
+            }
+            Err(source) => return Err(io_error(source)),
+        }
+    }
 }
 
 fn initialize_database_locked(path: &Path) -> Result<()> {
@@ -191,11 +274,11 @@ fn initialize_database_locked(path: &Path) -> Result<()> {
     ensure_commit_refs_without_uuid_parts(&mut conn, path)?;
     ensure_memories_schema(&conn, path)?;
     ensure_semantic_vector_schema(&conn, path)?;
-    conn.execute_batch(
-        "PRAGMA user_version = 1;
-         INSERT OR IGNORE INTO schema_migrations(version, name, applied_at)
-         VALUES (1, 'initial_schema', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'));",
-    )
+    conn.execute_batch(&format!(
+        "INSERT OR IGNORE INTO schema_migrations(version, name, applied_at)
+         VALUES (1, 'initial_schema', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'));
+         PRAGMA user_version = {SCHEMA_GENERATION};"
+    ))
     .map_err(|source| Error::Sqlite {
         path: path.to_path_buf(),
         source,
@@ -203,10 +286,7 @@ fn initialize_database_locked(path: &Path) -> Result<()> {
 
     drop(conn);
 
-    chmod(path, 0o600)?;
-    set_if_exists(&path.with_file_name("harness.db-wal"), 0o600)?;
-    set_if_exists(&path.with_file_name("harness.db-shm"), 0o600)?;
-    Ok(())
+    restrict_database_file_modes(path)
 }
 
 pub(crate) fn open_index(path: &Path) -> Result<Connection> {
@@ -249,9 +329,9 @@ fn try_open_index(path: &Path) -> Result<Connection> {
     ensure_events_fts_schema(&mut conn, path)?;
     ensure_all_schema_indexes(&conn, path)?;
     ensure_event_refs_schema(&mut conn, path)?;
-    ensure_user_only_message_text_schema(&mut conn, path)?;
-    ensure_bounded_file_paths(&mut conn, path)?;
-    ensure_commit_refs_without_uuid_parts(&mut conn, path)?;
+    // Migrations 5-7 can take minutes on a large store, so they run only in
+    // initialize_database, under the init lock with a bounded wait. A read
+    // path that opens an older store reads it in its older shape.
     ensure_memories_schema(&conn, path)?;
     Ok(conn)
 }
@@ -1628,6 +1708,91 @@ mod tests {
 
     /// Sibling tables in their post-memory, pre-pi shape: tool-constrained
     /// CHECKs without pi, plus the bookkeeping tables the open path touches.
+    /// A call that must not wait finishes well inside this bound; the waits
+    /// it must avoid (INIT_LOCK_WAIT and the SQLite busy timeout) are 30 s.
+    const NO_WAIT_BOUND: Duration = Duration::from_secs(2);
+
+    fn hold_init_lock(db_path: &Path) -> File {
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(db_path.with_file_name(INIT_LOCK_FILE_NAME))
+            .unwrap();
+        lock.lock_exclusive().unwrap();
+        lock
+    }
+
+    #[test]
+    fn current_store_initializes_without_the_init_lock_or_a_write() {
+        let temp = tempdir().unwrap();
+        let db_path = temp.path().join("harness.db");
+        initialize_database(&db_path).unwrap();
+        let _init_lock = hold_init_lock(&db_path);
+        let writer = Connection::open(&db_path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        let started = Instant::now();
+        initialize_database(&db_path).unwrap();
+        assert!(started.elapsed() < NO_WAIT_BOUND);
+        writer.execute_batch("ROLLBACK;").unwrap();
+    }
+
+    #[test]
+    fn setup_fails_with_index_busy_when_the_init_lock_stays_held() {
+        let temp = tempdir().unwrap();
+        let db_path = temp.path().join("harness.db");
+        let _init_lock = hold_init_lock(&db_path);
+        let lock_wait = Duration::from_millis(300);
+
+        match initialize_database_with_lock_wait(&db_path, lock_wait) {
+            Err(Error::IndexBusy { waited, .. }) => assert!(waited >= lock_wait),
+            other => panic!("expected IndexBusy, got {other:?}"),
+        }
+        assert!(
+            !db_path.exists(),
+            "a failed setup must not create the database"
+        );
+    }
+
+    #[test]
+    fn store_of_an_older_generation_runs_setup_and_records_the_current_one() {
+        let temp = tempdir().unwrap();
+        let db_path = temp.path().join("harness.db");
+        initialize_database(&db_path).unwrap();
+        Connection::open(&db_path)
+            .unwrap()
+            .execute_batch("PRAGMA user_version = 1;")
+            .unwrap();
+
+        initialize_database(&db_path).unwrap();
+        let user_version: i64 = Connection::open(&db_path)
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(user_version, SCHEMA_GENERATION);
+    }
+
+    #[test]
+    fn open_index_leaves_the_message_migration_to_initialize_database() {
+        let temp = tempdir().unwrap();
+        let db_path = temp.path().join("harness.db");
+        build_pre_message_migration_store(&db_path);
+
+        let conn = open_index(&db_path).unwrap();
+        assert!(messages_table_sql(&conn, &db_path)
+            .unwrap()
+            .contains(OLD_MESSAGES_TEXT_TOKEN));
+        drop(conn);
+
+        initialize_database(&db_path).unwrap();
+        let conn = open_index(&db_path).unwrap();
+        assert!(!messages_table_sql(&conn, &db_path)
+            .unwrap()
+            .contains(OLD_MESSAGES_TEXT_TOKEN));
+    }
+
     /// Rounds of concurrent first initialization; before the init lock, most
     /// rounds of four threads ended in `database is locked`.
     const CONCURRENT_INIT_ROUNDS: usize = 20;
@@ -2212,6 +2377,7 @@ CREATE TABLE metadata (
         .unwrap();
         drop(conn);
 
+        initialize_database(&db_path).unwrap();
         let conn = open_index(&db_path).unwrap();
         assert_eq!(
             message_rows(&conn),
@@ -2232,6 +2398,7 @@ CREATE TABLE metadata (
         assert_eq!(count_where(&conn, "schema_migrations", "version = 5"), 1);
         drop(conn);
 
+        initialize_database(&db_path).unwrap();
         let conn = open_index(&db_path).unwrap();
         assert_eq!(message_rows(&conn).len(), 3);
         assert_eq!(count_where(&conn, "schema_migrations", "version = 5"), 1);
@@ -2351,6 +2518,7 @@ CREATE TABLE metadata (
         }
         drop(conn);
 
+        initialize_database(&db_path).unwrap();
         let conn = open_index(&db_path).unwrap();
         let remaining: Vec<String> = conn
             .prepare("SELECT path FROM files ORDER BY id")
@@ -2375,6 +2543,7 @@ CREATE TABLE metadata (
         assert_eq!(count_where(&conn, "schema_migrations", "version = 6"), 1);
         drop(conn);
 
+        initialize_database(&db_path).unwrap();
         let conn = open_index(&db_path).unwrap();
         assert_eq!(count_where(&conn, "schema_migrations", "version = 6"), 1);
         assert_eq!(count_where(&conn, "files", "1 = 1"), 2);
@@ -2404,6 +2573,7 @@ CREATE TABLE metadata (
         .unwrap();
         drop(conn);
 
+        initialize_database(&db_path).unwrap();
         let conn = open_index(&db_path).unwrap();
         let refs: Vec<(String, String)> = conn
             .prepare("SELECT ref_kind, ref_value FROM event_refs ORDER BY ref_kind, ref_value")
@@ -2422,6 +2592,7 @@ CREATE TABLE metadata (
         assert_eq!(count_where(&conn, "schema_migrations", "version = 7"), 1);
         drop(conn);
 
+        initialize_database(&db_path).unwrap();
         let conn = open_index(&db_path).unwrap();
         assert_eq!(count_where(&conn, "event_refs", "1 = 1"), 2);
         assert_eq!(count_where(&conn, "schema_migrations", "version = 7"), 1);
