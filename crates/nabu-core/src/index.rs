@@ -20,6 +20,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::Path;
 
+use crate::paths::create_dir_0700;
+
 /// Outcome of [`index_once_single_flight`]: a pass ran (with its merged report)
 /// or another pass already held the index lock and this attempt was a no-op.
 /// Skips are expected under per-event triggering — the holding pass drains the
@@ -45,8 +47,14 @@ const SINGLE_FLIGHT_MAX_PASSES: usize = 8;
 /// This is the entry point the capture hook spawns: it is idempotent, bounded,
 /// and safe to invoke concurrently from every hook event.
 pub fn index_once_single_flight(home: &Path, options: IndexOptions) -> Result<SingleFlightOutcome> {
-    init_home(home)?;
-    let lock_path = home.join("index").join(".index.lock");
+    // Take the index lock before init_home. init_home can wait for another
+    // process's schema setup (a first-open migration, or reclaim), and every
+    // capture hook starts one of these passes: a pass that loses the lock
+    // must skip at once, or the passes pile up while that setup runs.
+    let index_dir = home.join("index");
+    create_dir_0700(home)?;
+    create_dir_0700(&index_dir)?;
+    let lock_path = index_dir.join(".index.lock");
     let lock_file = OpenOptions::new()
         .create(true)
         // Lock sentinel: content is never written, so do not truncate.
@@ -72,6 +80,9 @@ pub fn index_once_single_flight(home: &Path, options: IndexOptions) -> Result<Si
             });
         }
     }
+    // The lock is held: this pass runs the schema setup if one is due. On an
+    // error the lock file drops and the lock is released.
+    init_home(home)?;
 
     let mut indexed_events = 0usize;
     let mut pass_result = Ok(());
