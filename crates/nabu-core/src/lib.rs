@@ -118,7 +118,7 @@ mod purge;
 pub use purge::{purge_all, purge_before, purge_session};
 
 mod reclaim;
-pub use reclaim::{reclaim_index, ReclaimReport, VectorStagingOutcome};
+pub use reclaim::{reclaim_index, DedupeCompactionReport, ReclaimReport, VectorStagingOutcome};
 
 mod doctor;
 pub use doctor::{
@@ -154,6 +154,10 @@ pub(crate) use ingest::{
     append_envelope_locked, append_envelopes_locked, load_full_dedupe_sidecar_events,
     read_raw_dedupe_snapshot, remove_dedupe_sidecar_for_raw_file, resolved_payload_for_envelope,
     sequence_for_payload, source_event_id_for_payload, DedupeSidecarFiles, ExistingRawEvent,
+};
+pub(crate) use ingest::{
+    compact_dedupe_sidecar, list_dedupe_sidecar_bases, lock_raw_file, remove_dedupe_sidecar_base,
+    SidecarCompaction,
 };
 pub use ingest::{
     ingest_file, ingest_hook_event, ingest_hook_events, ingest_opencode_server_messages, init_home,

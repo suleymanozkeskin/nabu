@@ -206,6 +206,20 @@ pub(crate) fn print_reclaim_report(report: &ReclaimReport) {
             println!("  vector staging:    none present");
         }
     }
+    let dedupe = &report.dedupe;
+    println!(
+        "  dedupe sidecars:   {} rewritten, {} rebuilt from raw, {} already compact, {} orphans removed, {} old v1 files removed",
+        dedupe.sidecars_rewritten,
+        dedupe.sidecars_rebuilt_from_raw,
+        dedupe.sidecars_already_compact,
+        dedupe.orphan_sidecars_removed,
+        dedupe.legacy_files_removed,
+    );
+    println!(
+        "  dedupe spool:      {} -> {}",
+        ByteSize(dedupe.spool_bytes_before),
+        ByteSize(dedupe.spool_bytes_after)
+    );
 }
 
 pub(crate) fn print_purge_all_preview(preview: &PurgeAllReport, hooks: &[ConfigChangeReport]) {

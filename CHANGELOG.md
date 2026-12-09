@@ -5,6 +5,20 @@ in `docs/release-notes.md`.
 
 ## Unreleased
 
+- Size the dedupe sidecar of each raw file to its content. A sidecar now has
+  1 to 256 bucket files (a power of two, about 64 KiB of entries per bucket)
+  instead of always up to 256: one hook append still reads only the buckets of
+  its own keys, and a small session needs one file instead of up to 256 that
+  each take a 4 KB disk block. A sidecar grows its bucket count from its own
+  entries when it outgrows it. Version 2 sidecars (256 buckets) are read as
+  they are.
+
+- `nabu reclaim` also compacts the dedupe sidecars: it rewrites each one at the
+  bucket count that fits it, under the raw file's lock; rebuilds stale ones
+  from raw; and deletes sidecars whose raw file is gone and the version 1
+  `.keys`/`.offsets` files. The report states the `spool/dedupe` disk use
+  before and after.
+
 ## 0.1.12
 
 - Hook-started `index --once --single-flight` passes take the index lock
