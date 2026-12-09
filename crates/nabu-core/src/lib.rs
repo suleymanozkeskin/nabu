@@ -222,8 +222,8 @@ mod raw_seekable;
 mod raw_stream;
 pub(crate) use raw_stream::{
     append_target, list_raw_streams, logical_len, raw_stream_exists, raw_stream_metadata,
-    remove_raw_stream_files, seal_raw_stream, unseal_raw_stream, RawStreamReader, SealOutcome,
-    UnsealOutcome,
+    raw_stream_physical_len, remove_raw_stream_files, seal_raw_stream, unseal_raw_stream,
+    RawStreamReader, SealOutcome, UnsealOutcome,
 };
 mod raw;
 pub(crate) use raw::{
