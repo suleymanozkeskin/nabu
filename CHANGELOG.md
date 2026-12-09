@@ -5,6 +5,8 @@ in `docs/release-notes.md`.
 
 ## Unreleased
 
+## 0.1.12
+
 - Hook-started `index --once --single-flight` passes take the index lock
   before schema setup, and exit with `skipped` at once when another pass, a
   migration, or `nabu reclaim` holds it. In 0.1.11 each pass first waited for
