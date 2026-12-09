@@ -37,6 +37,16 @@ pub enum Error {
         required_bytes: u64,
         available_bytes: u64,
     },
+    /// Another nabu process held the schema setup lock longer than callers
+    /// wait, for example while it migrates a large store. Nothing was
+    /// changed; a later call can succeed.
+    #[error(
+        "index at {path} is busy: another nabu process is setting up its schema (waited {waited:?})"
+    )]
+    IndexBusy {
+        path: PathBuf,
+        waited: std::time::Duration,
+    },
     #[error("semantic search unavailable: {0}")]
     SemanticUnavailable(String),
     #[error("json error: {0}")]

@@ -125,7 +125,7 @@ fn cli_error_code(error: &Error) -> &'static str {
             "PERMISSION_DENIED"
         }
         Error::HomeUnavailable | Error::Io { .. } => "STORAGE_UNAVAILABLE",
-        Error::Sqlite { .. } => "INDEX_UNAVAILABLE",
+        Error::Sqlite { .. } | Error::IndexBusy { .. } => "INDEX_UNAVAILABLE",
         Error::InsufficientDiskSpace { .. } => "STORAGE_UNAVAILABLE",
         Error::TimeFormat(_) => "INTERNAL_ERROR",
     }

@@ -314,7 +314,7 @@ fn init_home_creates_required_layout_and_valid_sqlite_database() {
         .unwrap();
 
     assert_eq!(integrity, "ok");
-    assert_eq!(user_version, 1);
+    assert_eq!(user_version, crate::db::SCHEMA_GENERATION);
     assert_eq!(opencode_server_url(&home).unwrap(), None);
 }
 
@@ -6786,4 +6786,50 @@ fn concurrent_ingest_and_index_passes_on_one_home_all_succeed() {
             .unwrap();
         assert_eq!(indexed, CONCURRENT_INDEX_THREADS as i64);
     }
+}
+
+/// A call that must not wait finishes well inside this bound; the waits it
+/// must avoid (the init lock wait and the SQLite busy timeout) are 30 s.
+const NO_WAIT_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[test]
+fn single_flight_pass_skips_at_once_while_another_pass_holds_the_index_lock() {
+    use fs2::FileExt;
+    use std::fs::OpenOptions;
+
+    let temp = tempdir().unwrap();
+    let home = temp.path().join("home");
+    init_home(&home).unwrap();
+    let index_dir = home.join("index");
+    let open_lock = |name: &str| {
+        OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(index_dir.join(name))
+            .unwrap()
+    };
+    let index_lock = open_lock(".index.lock");
+    index_lock.lock_exclusive().unwrap();
+    // A pass that reached init_home would now wait for the init lock: the
+    // store is not current and another process holds that lock.
+    let init_lock = open_lock(".init.lock");
+    init_lock.lock_exclusive().unwrap();
+    Connection::open(index_dir.join("harness.db"))
+        .unwrap()
+        .execute_batch("PRAGMA user_version = 1;")
+        .unwrap();
+
+    let started = std::time::Instant::now();
+    let outcome = index_once_single_flight(
+        &home,
+        IndexOptions {
+            embed: false,
+            sync_memory: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(outcome, SingleFlightOutcome::Skipped);
+    assert!(started.elapsed() < NO_WAIT_BOUND);
 }
