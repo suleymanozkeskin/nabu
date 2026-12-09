@@ -26,6 +26,20 @@ Raw session files are canonical:
 raw/{tool}/{tool}_{sanitized_session_id}.jsonl
 ```
 
+A raw stream sealed by `nabu reclaim --seal-raw` keeps the same name as its
+identity, and stores its bytes in three files next to it:
+
+```text
+raw/{tool}/{base}.raw.json          manifest: generation N and the sealed length
+raw/{tool}/{base}.gN.jsonl.zst      bytes [0, sealed length): zstd seekable format
+raw/{tool}/{base}.gN.tail.jsonl     the bytes after them, plain JSONL; appends go here
+```
+
+Raw offsets stay offsets into the uncompressed stream. `zstd -dc
+{base}.gN.jsonl.zst` followed by the tail file gives the original JSONL;
+`nabu export` reads it for you. `nabu raw unseal` writes a plain
+`{base}.jsonl` back.
+
 The SQLite index is derived and can be rebuilt from raw files.
 `index/`, `spool/`, and `models/` are derived/cache state. `raw/` plus
 `blobs/sha256/` are the canonical full-fidelity history store.
@@ -645,12 +659,13 @@ nabu purge --all --keep-model --yes
 ### `nabu reclaim` — return free index space to the disk
 
 ```shell
-nabu reclaim [--json]
+nabu reclaim [--json] [--seal-raw]
 ```
 
 | Flag | Description | Default |
 | --- | --- | --- |
 | `--json` | Print the report as JSON. | off |
+| `--seal-raw` | Also compress the complete 1 MiB frames of every raw stream. | off |
 
 Rewrites `index/harness.db` without its free pages. Steps, in order:
 
@@ -663,6 +678,18 @@ Rewrites `index/harness.db` without its free pages. Steps, in order:
 7. Runs the FTS5 `optimize` command, `VACUUM`, and a truncating WAL checkpoint.
 
 The report states the database size before and after, what happened to the vector staging rows, the batch events rendered again, and the sidecar counts with the `spool/dedupe` disk use before and after. Raw files, blobs, and checkpoints are not touched. `reclaim` can run again at any time; on a database without free pages it only rewrites the file.
+
+With `--seal-raw`, before the index steps, every raw stream is sealed under its raw file lock: its complete frames (whole lines, each frame ending at the first line end at or after 1 MiB) move into `{base}.gN.jsonl.zst`, and the rest stays in the plain tail that hooks append to. Each new generation is verified by decompressing its new frames before its manifest is renamed into place; the files of the previous generation are deleted after. A Claude session of 2.1 GB sealed to 240 MB. The first index pass after a seal reads the stream once from the start (its identity changed) and indexes nothing new.
+
+A nabu version before 0.1.15 cannot read sealed streams: it would start a new plain file for the session. Run `nabu raw unseal` before you go back to one. Back up `raw/` before the first seal: for a session the upstream tool no longer keeps, it is the only copy.
+
+### `nabu raw unseal` — write sealed raw streams back to plain JSONL
+
+```shell
+nabu raw unseal [--session TOOL:SESSION_ID] [--json]
+```
+
+Writes each sealed stream, or the one session, back to `{base}.jsonl` under its raw file lock, then deletes the manifest and the sealed files. The plain file is written in full before the manifest is removed. Needs free disk space for the uncompressed size of one stream at a time. A plain `{base}.jsonl` next to a sealed stream that holds other bytes (for example lines an older nabu appended) stops the command for that stream with an error; nothing is overwritten.
 
 ### `nabu bench` — micro-benchmark ingest and search
 

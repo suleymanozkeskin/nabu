@@ -10,7 +10,10 @@ use crate::{
     chmod, compact_dedupe_sidecar, init_home, list_dedupe_sidecar_bases, lock_raw_file, open_index,
     remove_dedupe_sidecar_base, Error, Result, SidecarCompaction, Tool,
 };
-use crate::{rerender_legacy_batch_events, BatchRerenderReport};
+use crate::{
+    list_raw_streams, rerender_legacy_batch_events, seal_all_raw_streams, BatchRerenderReport,
+    RawSealOutcome, RawSealing,
+};
 use fs2::FileExt;
 use rusqlite::Connection;
 use serde::Serialize;
@@ -49,6 +52,7 @@ pub struct ReclaimReport {
     pub vector_staging: VectorStagingOutcome,
     pub dedupe: DedupeCompactionReport,
     pub batch_rerender: BatchRerenderReport,
+    pub raw_seal: RawSealOutcome,
 }
 
 /// What reclaim did to the dedupe sidecars in `spool/dedupe`.
@@ -100,10 +104,17 @@ struct DatabaseExtent {
 ///   `vector_unit_texts`.
 /// - Runs the FTS `optimize` command, `VACUUM`, and a truncating checkpoint.
 ///
-/// Does not touch raw files, spool, blobs, or captured events. After a failure
-/// past the space check, the deletes and `optimize` may be applied while
-/// `VACUUM` did not run; the index stays valid. Safe to run again.
+/// Raw files change only with [`RawSealing::Seal`]: every stream's complete
+/// frames are compressed under its raw file lock, before the index steps.
+/// Blobs and captured events are not touched. After a failure past the space
+/// check, the steps before it may be applied while `VACUUM` did not run; the
+/// index and the raw streams stay valid. Safe to run again.
 pub fn reclaim_index(home: &Path) -> Result<ReclaimReport> {
+    reclaim_index_with(home, RawSealing::Keep)
+}
+
+/// [`reclaim_index`] with a choice whether to seal raw streams.
+pub fn reclaim_index_with(home: &Path, sealing: RawSealing) -> Result<ReclaimReport> {
     init_home(home)?;
     let index_dir = home.join("index");
     let _lock = lock_index_exclusive(&index_dir.join(".index.lock"))?;
@@ -119,6 +130,10 @@ pub fn reclaim_index(home: &Path) -> Result<ReclaimReport> {
         source,
     })?;
     ensure_free_space(&db_path, extent.live_bytes(), available_bytes)?;
+    let raw_seal = match sealing {
+        RawSealing::Keep => RawSealOutcome::NotRequested,
+        RawSealing::Seal => RawSealOutcome::Sealed(seal_all_raw_streams(home)?),
+    };
     let dedupe = compact_dedupe_sidecars(home)?;
     let batch_rerender = rerender_legacy_batch_events(&mut conn, &db_path)?;
     point_temp_files_at(&conn, &db_path, &index_dir)?;
@@ -138,6 +153,7 @@ pub fn reclaim_index(home: &Path) -> Result<ReclaimReport> {
         vector_staging,
         dedupe,
         batch_rerender,
+        raw_seal,
     })
 }
 
@@ -183,36 +199,19 @@ fn compact_dedupe_sidecars(home: &Path) -> Result<DedupeCompactionReport> {
     })
 }
 
-/// Every `raw/<tool>/*.jsonl` file of the home, sorted.
+/// Every raw stream of the home (plain or sealed), sorted.
 fn list_raw_files(home: &Path) -> Result<Vec<std::path::PathBuf>> {
     let mut raw_files = Vec::new();
     for tool in Tool::all() {
-        let dir = home.join("raw").join(tool.as_str());
-        let entries = match fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(source) => return Err(Error::Io { path: dir, source }),
-        };
-        for entry in entries {
-            let path = entry
-                .map_err(|source| Error::Io {
-                    path: dir.clone(),
-                    source,
-                })?
-                .path();
-            if path.extension().and_then(|value| value.to_str()) == Some("jsonl") {
-                raw_files.push(path);
-            }
-        }
+        raw_files.extend(list_raw_streams(&home.join("raw").join(tool.as_str()))?);
     }
-    raw_files.sort();
     Ok(raw_files)
 }
 
 /// Disk space (allocated blocks, not apparent size) of the files in `dir` and
 /// its subdirectories down to `depth` levels. A missing directory uses none.
 /// Symlinks are counted as links, not followed.
-fn allocated_bytes(dir: &Path, depth: u32) -> Result<u64> {
+pub(crate) fn allocated_bytes(dir: &Path, depth: u32) -> Result<u64> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),

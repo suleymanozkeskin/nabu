@@ -7,20 +7,21 @@ use crate::{
     checkpoint_is_current, chmod, compaction_state_for, embed_index_if_available_with_progress,
     ensure_semantic_vector_schema, extract_refs, file_paths_for_payload, hash_line, init_home,
     insert_vector_unit_rows, load_checkpoint_from_conn, message_text_for_document, open_index,
-    resolved_payload_for_envelope, role_for, search_document_for_event, source_file_metadata,
-    string_field, sync_memory, tool_invocation_id_for_payload, tool_status_for,
-    write_raw_index_checkpoint, CanonicalType, EmbeddingIndexProgress, Error, EventEnvelope,
-    IndexOptions, IndexReport, Result, SearchDocument, SourceCheckpoint, SourceFileMetadata, Tool,
+    resolved_payload_for_envelope, role_for, search_document_for_event, string_field, sync_memory,
+    tool_invocation_id_for_payload, tool_status_for, write_raw_index_checkpoint, CanonicalType,
+    EmbeddingIndexProgress, Error, EventEnvelope, IndexOptions, IndexReport, Result,
+    SearchDocument, SourceCheckpoint, SourceFileMetadata, Tool,
 };
 use fs2::FileExt;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 use std::collections::HashSet;
-use std::fs::{self, File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::{batch_search_document, batch_tool_calls, record_batch_render, uncovered_batch_calls};
+use crate::{list_raw_streams, raw_stream_metadata, RawStreamReader};
 
 use crate::paths::create_dir_0700;
 
@@ -170,20 +171,9 @@ where
             continue;
         }
 
-        let entries = fs::read_dir(&raw_dir).map_err(|source| Error::Io {
-            path: raw_dir.clone(),
-            source,
-        })?;
-        for entry in entries {
-            let entry = entry.map_err(|source| Error::Io {
-                path: raw_dir.clone(),
-                source,
-            })?;
-            let path = entry.path();
-            if path.extension().and_then(|value| value.to_str()) != Some("jsonl") {
-                continue;
-            }
-            let source_meta = source_file_metadata(&path)?;
+        // Raw streams, plain or sealed: generation files are parts of one.
+        for path in list_raw_streams(&raw_dir)? {
+            let source_meta = raw_stream_metadata(&path)?;
             let checkpoint = load_checkpoint_from_conn(&tx, &db_path, tool, "raw_jsonl", &path)?;
             if checkpoint_is_current(checkpoint.as_ref(), &source_meta) {
                 continue;
@@ -241,7 +231,7 @@ struct ResumeAnchor {
 /// per-line indexing cost is paid on the tail alone rather than on every already
 /// indexed line, which is what removes the per-session quadratic blowup.
 fn resume_anchor_for_checkpoint(
-    reader: &mut BufReader<File>,
+    reader: &mut BufReader<RawStreamReader>,
     path: &Path,
     checkpoint: &SourceCheckpoint,
     source_meta: &SourceFileMetadata,
@@ -302,11 +292,7 @@ fn index_raw_file(
     checkpoint: Option<&SourceCheckpoint>,
     source_meta: &SourceFileMetadata,
 ) -> Result<RawIndexFileReport> {
-    let file = File::open(path).map_err(|source| Error::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let mut reader = BufReader::new(file);
+    let mut reader = BufReader::new(RawStreamReader::open(path)?);
 
     let anchor = match checkpoint {
         Some(checkpoint) => {

@@ -33,10 +33,10 @@ use nabu_core::{
     export_session_jsonl_with_options, export_session_markdown_with_options, get_memory,
     index_once_single_flight, index_once_with_options_and_progress, ingest_file,
     ingest_hook_events, init_home, list_memories, list_sessions, malformed_native_payload,
-    prune_embedding_cache, purge_all, purge_before, purge_session, reclaim_index,
-    reconcile_codex_rollout, redact_export_text, resolve_home, search_history_page, sync_memory,
-    CodexRollout, CodexRolloutClaim, CodexRolloutReconcile, Error, IndexOptions, PurgeAllOptions,
-    SearchMode, SearchOptions, SessionOptions, SingleFlightOutcome, Source, Tool,
+    prune_embedding_cache, purge_all, purge_before, purge_session, reconcile_codex_rollout,
+    redact_export_text, resolve_home, search_history_page, sync_memory, CodexRollout,
+    CodexRolloutClaim, CodexRolloutReconcile, Error, IndexOptions, PurgeAllOptions, SearchMode,
+    SearchOptions, SessionOptions, SingleFlightOutcome, Source, Tool,
 };
 #[cfg(test)]
 use nabu_core::{index_once, ingest_hook_event};
@@ -246,6 +246,16 @@ enum Command {
     Reclaim {
         #[arg(long)]
         json: bool,
+        /// Also compress the complete 1 MiB frames of every raw stream. A nabu
+        /// version before 0.1.15 cannot read sealed streams: run
+        /// `nabu raw unseal` before you go back to one.
+        #[arg(long)]
+        seal_raw: bool,
+    },
+    /// Raw stream maintenance.
+    Raw {
+        #[command(subcommand)]
+        command: RawCommand,
     },
     Mcp {
         #[command(subcommand)]
@@ -265,7 +275,10 @@ impl Command {
                 MemoryCommand::Show { format, .. } => *format == OutputFormat::Json,
                 MemoryCommand::Sync { .. } => false,
             },
-            Command::Doctor { json, .. } | Command::Reclaim { json } => *json,
+            Command::Doctor { json, .. } | Command::Reclaim { json, .. } => *json,
+            Command::Raw {
+                command: RawCommand::Unseal { json, .. },
+            } => *json,
             Command::Mcp {
                 command: McpCommand::Validate { json, .. },
             } => *json,
@@ -401,6 +414,18 @@ enum EmbedCommand {
         yes: bool,
         #[arg(long)]
         json_progress: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum RawCommand {
+    /// Write sealed raw streams back to plain JSONL files: all of them, or
+    /// one session. Needed before running a nabu version before 0.1.15.
+    Unseal {
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -1092,14 +1117,50 @@ fn run(cli: Cli) -> nabu_core::Result<()> {
                 eprintln!("{PURGE_RECLAIM_HINT}");
             }
         }
-        Command::Reclaim { json: as_json } => {
-            let report = reclaim_index(&home)?;
+        Command::Reclaim {
+            json: as_json,
+            seal_raw,
+        } => {
+            let sealing = match seal_raw {
+                true => nabu_core::RawSealing::Seal,
+                false => nabu_core::RawSealing::Keep,
+            };
+            let report = nabu_core::reclaim_index_with(&home, sealing)?;
             match as_json {
                 true => println!(
                     "{}",
                     serde_json::to_string_pretty(&json_success(serde_json::to_value(report)?))?
                 ),
                 false => print_reclaim_report(&report),
+            }
+        }
+        Command::Raw {
+            command:
+                RawCommand::Unseal {
+                    session,
+                    json: as_json,
+                },
+        } => {
+            let scope = match session.as_deref() {
+                Some(selector) => {
+                    let (tool, session_id) = parse_session_selector(selector)?;
+                    nabu_core::UnsealScope::Session {
+                        tool,
+                        session_id: session_id.to_string(),
+                    }
+                }
+                None => nabu_core::UnsealScope::AllStreams,
+            };
+            let report = nabu_core::unseal_raw(&home, scope)?;
+            match as_json {
+                true => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json_success(serde_json::to_value(report)?))?
+                ),
+                false => println!(
+                    "nabu raw unseal\n  streams unsealed:  {}\n  already plain:     {}\n  bytes written:     {}",
+                    report.streams_unsealed, report.streams_already_plain, report.bytes_written
+                ),
             }
         }
         Command::Doctor {

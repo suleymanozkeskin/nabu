@@ -283,9 +283,10 @@ fn codex_capture_freshness_from_roots(home: &Path, roots: &[PathBuf]) -> Capture
     let mut missing: Vec<(String, SystemTime)> = Vec::new();
     let mut hookless_sessions = 0usize;
     for (session_id, source) in &source_sessions_by_id {
-        let captured = fs::metadata(canonical_raw_path(home, Tool::Codex, session_id.as_str()))
-            .map(|metadata| metadata.len() > 0)
-            .unwrap_or(false);
+        let captured =
+            crate::logical_len(&canonical_raw_path(home, Tool::Codex, session_id.as_str()))
+                .map(|len| len > 0)
+                .unwrap_or(false);
         if captured {
             continue;
         }
@@ -482,13 +483,10 @@ fn tool_index_freshness(
     let mut indexed_bytes = 0u64;
     let mut pending_files = 0usize;
 
-    if let Ok(entries) = fs::read_dir(&raw_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|value| value.to_str()) != Some("jsonl") {
-                continue;
-            }
-            let Ok(size) = entry.metadata().map(|meta| meta.len()) else {
+    // Logical sizes: a sealed stream's files are smaller than what it holds.
+    if let Ok(streams) = crate::list_raw_streams(&raw_dir) {
+        for path in streams {
+            let Ok(size) = crate::logical_len(&path) else {
                 continue;
             };
             raw_bytes += size;

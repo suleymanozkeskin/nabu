@@ -4,7 +4,6 @@ use crate::{
     canonical_raw_path, redact_json_value, redact_text, session_events, Error, Result, Tool,
 };
 use serde_json::Value;
-use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
@@ -16,11 +15,7 @@ pub fn export_session_jsonl_with_options(
 ) -> Result<String> {
     let path = canonical_raw_path(home, tool, session_id);
     let mut content = String::new();
-    File::open(&path)
-        .map_err(|source| Error::Io {
-            path: path.clone(),
-            source,
-        })?
+    crate::RawStreamReader::open(&path)?
         .read_to_string(&mut content)
         .map_err(|source| Error::Io { path, source })?;
     if !redact {

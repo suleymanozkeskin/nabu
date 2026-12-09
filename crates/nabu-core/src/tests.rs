@@ -7259,3 +7259,126 @@ fn reclaim_renders_legacy_batch_events_again_and_purge_stays_exact() {
     assert!(fts_rowids(&home, "alphatwinmarker").is_empty());
     assert!(fts_rowids(&home, "bravobatchmarker").is_empty());
 }
+
+const SEALED_SESSION: &str = "sealed-session";
+
+fn sealed_session_prompt(index: usize) -> Value {
+    json!({
+        "session_id": SEALED_SESSION,
+        "hook_event_name": "UserPromptSubmit",
+        "message_id": format!("sealed-{index}"),
+        "prompt": format!("sealedmarker{index} {}", "padding text ".repeat(40))
+    })
+}
+
+/// A home with one Claude session of 2,500 prompts (about 1.5 MB raw,
+/// more than one 1 MiB frame), indexed.
+fn home_with_large_session() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+    let temp = tempdir().unwrap();
+    let home = temp.path().join("home");
+    init_home(&home).unwrap();
+    for index in 0..2_500 {
+        ingest_hook_event(&home, Tool::Claude, sealed_session_prompt(index)).unwrap();
+    }
+    index_once(&home).unwrap();
+    let raw_path = canonical_raw_path(&home, Tool::Claude, SEALED_SESSION);
+    (temp, home, raw_path)
+}
+
+fn indexed_event_count(home: &Path) -> i64 {
+    Connection::open(home.join("index").join("harness.db"))
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
+        .unwrap()
+}
+
+#[test]
+fn sealed_raw_stream_serves_every_reader_and_keeps_capturing() {
+    let (_temp, home, raw_path) = home_with_large_session();
+    let original = fs::read(&raw_path).unwrap();
+    let events_before = indexed_event_count(&home);
+
+    let report = crate::reclaim_index_with(&home, crate::RawSealing::Seal).unwrap();
+    let crate::RawSealOutcome::Sealed(seal) = report.raw_seal else {
+        panic!("reclaim --seal-raw must report sealing");
+    };
+    assert_eq!(seal.streams_sealed, 1);
+    assert!(seal.raw_bytes_after < seal.raw_bytes_before);
+    assert!(
+        !raw_path.exists(),
+        "the plain file is replaced by the sealed stream"
+    );
+
+    // Every reader sees the same bytes and events.
+    let exported =
+        crate::export_session_jsonl_with_options(&home, Tool::Claude, SEALED_SESSION, false)
+            .unwrap();
+    assert_eq!(exported.as_bytes(), original.as_slice());
+    let hits = search_history(&home, "sealedmarker1234", 5).unwrap();
+    assert!(hits[0].snippet.contains("sealedmarker1234"));
+    let pointer_payload = crate::payload_for_raw_pointer(
+        &raw_path.display().to_string(),
+        1235,
+        Some(raw_offset_for_line(&raw_path_bytes_file(&home, &original), 1234) as i64),
+    )
+    .unwrap();
+    assert!(pointer_payload["prompt"]
+        .as_str()
+        .unwrap()
+        .starts_with("sealedmarker1234 "));
+
+    // The index pass re-reads the stream once (new identity) and adds nothing.
+    index_once(&home).unwrap();
+    assert_eq!(indexed_event_count(&home), events_before);
+
+    // Capture continues: a repeat is deduplicated, a new event lands at the
+    // logical end and is indexed.
+    assert!(
+        !ingest_hook_event(&home, Tool::Claude, sealed_session_prompt(7))
+            .unwrap()
+            .appended
+    );
+    let appended = ingest_hook_event(&home, Tool::Claude, sealed_session_prompt(2_500)).unwrap();
+    assert!(appended.appended);
+    assert_eq!(appended.raw_offset, original.len() as u64);
+    index_once(&home).unwrap();
+    assert_eq!(indexed_event_count(&home), events_before + 1);
+    assert!(search_history(&home, "sealedmarker2500", 5).unwrap()[0]
+        .snippet
+        .contains("sealedmarker2500"));
+
+    // Unseal writes the full stream back to the plain file.
+    let unsealed = crate::unseal_raw(&home, crate::UnsealScope::AllStreams).unwrap();
+    assert_eq!(unsealed.streams_unsealed, 1);
+    let plain = fs::read(&raw_path).unwrap();
+    assert!(plain.starts_with(&original));
+    assert_eq!(raw_line_count(&raw_path), 2_501);
+}
+
+/// A plain copy of `bytes` to find line offsets with the existing helper.
+fn raw_path_bytes_file(home: &Path, bytes: &[u8]) -> std::path::PathBuf {
+    let path = home.join("offsets-copy.jsonl");
+    fs::write(&path, bytes).unwrap();
+    path
+}
+
+#[test]
+fn purge_works_on_a_sealed_raw_stream() {
+    let (_temp, home, raw_path) = home_with_large_session();
+    crate::reclaim_index_with(&home, crate::RawSealing::Seal).unwrap();
+    assert!(!raw_path.exists());
+
+    // --before with a date before every event keeps every line; the sealed
+    // stream is written back to a plain file first.
+    purge_before(&home, "2000-01-01T00:00:00Z").unwrap();
+    assert_eq!(raw_line_count(&raw_path), 2_500);
+
+    crate::reclaim_index_with(&home, crate::RawSealing::Seal).unwrap();
+    purge_session(&home, Tool::Claude, SEALED_SESSION).unwrap();
+    let left: Vec<String> = fs::read_dir(home.join("raw").join("claude"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| !name.ends_with(".lock"))
+        .collect();
+    assert!(left.is_empty(), "files left after purge: {left:?}");
+}

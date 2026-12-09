@@ -5,6 +5,25 @@ in `docs/release-notes.md`.
 
 ## Unreleased
 
+- Add sealed raw streams. `nabu reclaim --seal-raw` compresses the complete
+  1 MiB frames of every raw stream into the zstd seekable format (zstd level 3,
+  a content checksum per frame) and keeps the rest as a plain tail that hooks
+  append to. A manifest (`{base}.raw.json`) names the current generation; its
+  rename is the only commit point, so an interrupted seal leaves the previous
+  generation readable. Raw offsets stay offsets into the uncompressed stream,
+  so index rows, dedupe sidecars, and checkpoints do not change. Every reader
+  (pointer reads, search, show, export, index, purge, doctor) reads sealed
+  streams. A 2.1 GB Claude session sealed to 240 MB; `zstd -dc` plus the tail
+  gives the original bytes.
+
+- Add `nabu raw unseal [--session TOOL:SESSION_ID]`, which writes sealed
+  streams back to plain JSONL. Versions before this one cannot read sealed
+  streams; run it before going back to one.
+
+- `purge --before` holds each raw file's lock while it rewrites the file, so a
+  hook append during the rewrite is no longer lost. A sealed stream is written
+  back to its plain file before the rewrite.
+
 ## 0.1.14
 
 - Index a Claude `PostToolBatch` event from its calls. A call whose
