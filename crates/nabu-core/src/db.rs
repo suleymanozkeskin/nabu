@@ -5,8 +5,8 @@
 use crate::document::MAX_STORED_PATH_BYTES;
 use crate::provenance::extract_refs;
 use crate::{
-    chmod, payload_for_raw_pointer, search_document_for_event, set_if_exists, CanonicalType, Error,
-    Result, SQLITE_SCHEMA,
+    chmod, payload_for_raw_pointer, set_if_exists, CanonicalType, Error, IndexedDocuments, Result,
+    SQLITE_SCHEMA,
 };
 use fs2::FileExt;
 use rusqlite::{Connection, OptionalExtension, Transaction};
@@ -141,8 +141,10 @@ const INIT_LOCK_POLL: Duration = Duration::from_millis(100);
 /// `PRAGMA user_version` that [`initialize_database`] writes as its last step.
 /// A store with this value has every setup step of this version, so later
 /// calls only read it. Raise it when a setup step is added that existing
-/// stores must run. Versions before 0.1.12 wrote 1.
-pub(crate) const SCHEMA_GENERATION: i64 = 2;
+/// stores must run. Versions before 0.1.12 wrote 1; 2 is 0.1.12 and 0.1.13;
+/// 3 adds `batch_renders`, `batch_render_calls`, and
+/// `idx_events_tool_invocation` (`schema.sql`).
+pub(crate) const SCHEMA_GENERATION: i64 = 3;
 
 /// Create or upgrade the schema of the database at `path`.
 ///
@@ -1597,6 +1599,9 @@ fn insert_refs_from_searchable_text(tx: &Transaction, path: &Path) -> Result<()>
 }
 
 fn rebuild_events_fts(conn: &Connection, path: &Path) -> Result<()> {
+    // Batch events render through their stored decision, so the rebuilt
+    // rows equal the rows a purge later deletes.
+    let mut documents = IndexedDocuments::new(conn, path)?;
     let mut select = conn
         .prepare(
             "SELECT id, payload_json, tool, session_id, canonical_type, raw_file, raw_line, raw_offset
@@ -1666,7 +1671,7 @@ fn rebuild_events_fts(conn: &Connection, path: &Path) -> Result<()> {
             Some(payload_json) => serde_json::from_str(payload_json)?,
             None => payload_for_raw_pointer(&raw_file, raw_line, raw_offset)?,
         };
-        let document = search_document_for_event(canonical_type, &payload);
+        let document = documents.document(event_id, canonical_type, &payload)?;
         insert
             .execute((
                 event_id,

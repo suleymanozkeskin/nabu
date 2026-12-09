@@ -215,6 +215,11 @@ pub(crate) fn print_reclaim_report(report: &ReclaimReport) {
         dedupe.orphan_sidecars_removed,
         dedupe.legacy_files_removed,
     );
+    let batch = &report.batch_rerender;
+    println!(
+        "  batch events:      {} rendered again; {} calls kept, {} covered by their own tool result",
+        batch.events_rerendered, batch.calls_kept, batch.calls_covered_by_twin,
+    );
     println!(
         "  dedupe spool:      {} -> {}",
         ByteSize(dedupe.spool_bytes_before),

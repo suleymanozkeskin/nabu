@@ -20,6 +20,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::Path;
 
+use crate::{batch_search_document, batch_tool_calls, record_batch_render, uncovered_batch_calls};
+
 use crate::paths::create_dir_0700;
 
 /// Outcome of [`index_once_single_flight`]: a pass ran (with its merged report)
@@ -403,7 +405,22 @@ fn insert_indexed_event(
     }
 
     let payload = resolved_payload_for_envelope(path, envelope)?;
-    let search_document = search_document_for_event(envelope.canonical_type, &payload);
+    // A batch event keeps in full only the calls no tool.result twin holds;
+    // the decision is stored with the event so every later render matches.
+    let batch_full_calls = match batch_tool_calls(&payload) {
+        Some(calls) => Some(uncovered_batch_calls(
+            conn,
+            path,
+            envelope.tool,
+            &envelope.session_id,
+            calls,
+        )?),
+        None => None,
+    };
+    let search_document = match &batch_full_calls {
+        Some(full_calls) => batch_search_document(&payload, full_calls),
+        None => search_document_for_event(envelope.canonical_type, &payload),
+    };
     let tool_invocation_id = tool_invocation_id_for_payload(envelope.canonical_type, &payload);
     let searchable_text = search_document.render();
     let raw_file = path.display().to_string();
@@ -517,6 +534,9 @@ fn insert_indexed_event(
     }
 
     let event_id = conn.last_insert_rowid();
+    if let Some(full_calls) = &batch_full_calls {
+        record_batch_render(conn, path, event_id, full_calls)?;
+    }
     insert_derived_rows(
         conn,
         path,
