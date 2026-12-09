@@ -18,7 +18,7 @@ Codex guardian review sessions run without hooks. Doctor counts them as `hookles
 
 This mode is not guaranteed to capture assistant deltas as they appear. For exact append-as-message-appears capture, the recommended Codex path is streaming ingestion from `codex exec --json` or app-server notifications, recorded with raw event source `exec_json` or `app_server`.
 
-Raw payloads are preserved before normalization. If a transcript shape changes, ingestion must keep the raw payload and index a best-effort canonical event instead of crashing. A record that no canonical type models (token counters, turn bookkeeping, developer instructions, or a record kind a newer tool version added) is stored as `unclassified`. `error` is reserved for real failures: an unparseable line, a broken session header, or a tool-reported error event. Events captured before `unclassified` existed keep their stored `error` type.
+Raw payloads are preserved before normalization. `nabu reclaim --seal-raw` compresses whole lines of a raw stream into zstd frames without changing a byte or an offset of the stream; every seal is verified before it commits, every frame carries a content checksum, and `nabu raw unseal` restores the plain file. If a transcript shape changes, ingestion must keep the raw payload and index a best-effort canonical event instead of crashing. A record that no canonical type models (token counters, turn bookkeeping, developer instructions, or a record kind a newer tool version added) is stored as `unclassified`. `error` is reserved for real failures: an unparseable line, a broken session header, or a tool-reported error event. Events captured before `unclassified` existed keep their stored `error` type.
 
 ## Per-Tool Capture Modes
 
