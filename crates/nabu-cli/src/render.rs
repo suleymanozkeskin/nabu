@@ -14,7 +14,7 @@ use nabu_adapters::{claude_status, codex_status, opencode_status, pi_status, Con
 use nabu_core::{
     capture_freshness, doctor_with_options, index_freshness, latest_event, CaptureFreshness,
     Corroboration, Error, IndexFreshness, PurgeAction, PurgeAllReport, PurgeTier, RawSealOutcome,
-    ReclaimReport, SearchPage, SessionPage, SummaryKind, Tool, VectorStagingOutcome,
+    ReclaimReport, SearchPage, SessionPage, SummaryKind, Tool, VacuumOutcome, VectorStagingOutcome,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -195,6 +195,17 @@ pub(crate) fn print_reclaim_report(report: &ReclaimReport) {
         "  index size after:  {}",
         ByteSize(report.database_bytes_after)
     );
+    match report.vacuum {
+        VacuumOutcome::Vacuumed => println!("  vacuum:            done"),
+        VacuumOutcome::SkippedForSpace {
+            required_bytes,
+            available_bytes,
+        } => println!(
+            "  vacuum:            skipped: needs {} free, {} available (run nabu reclaim again with more space)",
+            ByteSize(required_bytes),
+            ByteSize(available_bytes)
+        ),
+    }
     match report.vector_staging {
         VectorStagingOutcome::Removed { units, texts } => {
             println!("  vector staging:    removed {units} units and {texts} texts");

@@ -130,7 +130,8 @@ pub use raw_maintenance::{
 };
 mod reclaim;
 pub use reclaim::{
-    reclaim_index, reclaim_index_with, DedupeCompactionReport, ReclaimReport, VectorStagingOutcome,
+    reclaim_index, reclaim_index_with, DedupeCompactionReport, ReclaimReport, VacuumOutcome,
+    VectorStagingOutcome,
 };
 
 mod doctor;

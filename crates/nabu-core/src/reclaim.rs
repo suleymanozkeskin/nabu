@@ -53,6 +53,20 @@ pub struct ReclaimReport {
     pub dedupe: DedupeCompactionReport,
     pub batch_rerender: BatchRerenderReport,
     pub raw_seal: RawSealOutcome,
+    pub vacuum: VacuumOutcome,
+}
+
+/// Whether reclaim ran `VACUUM`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum VacuumOutcome {
+    Vacuumed,
+    /// The volume had less free space than `VACUUM` can need (twice the live
+    /// database); every other step ran.
+    SkippedForSpace {
+        required_bytes: u64,
+        available_bytes: u64,
+    },
 }
 
 /// What reclaim did to the dedupe sidecars in `spool/dedupe`.
@@ -97,8 +111,6 @@ struct DatabaseExtent {
 ///   until return. It waits for a running index pass; hook-spawned passes skip
 ///   while it is held.
 /// - Opens the index, which applies pending migrations.
-/// - Fails with [`Error::InsufficientDiskSpace`] when the volume holds less
-///   than twice the live database size. Nothing has changed at that point.
 /// - Renders every Claude batch event indexed before stored render decisions
 ///   again from its calls (see `batch_render`), in chunked transactions.
 /// - Compacts every dedupe sidecar under its raw file's lock: rewrites it at
@@ -106,12 +118,14 @@ struct DatabaseExtent {
 ///   deletes version 1 `.keys`/`.offsets` files and orphaned sidecars.
 /// - Without the `semantic` feature, deletes all rows of `vector_units` and
 ///   `vector_unit_texts`.
-/// - Runs the FTS `optimize` command, `VACUUM`, and a truncating checkpoint.
+/// - Runs the FTS `optimize` command, then `VACUUM` when the volume has free
+///   space of twice the live database size at that point, else reports
+///   [`VacuumOutcome::SkippedForSpace`]; then a truncating checkpoint.
 ///
 /// Raw files change only with [`RawSealing::Seal`]: every stream's complete
-/// frames are compressed under its raw file lock, first of all steps, so the
-/// free-space rule of `VACUUM` counts the space sealing returned. When that
-/// rule then fails, the sealed streams stay sealed and nothing else changed.
+/// frames are compressed under its raw file lock, first of all steps. Each
+/// stream needs free space of its current file sizes, else reclaim fails with
+/// `InsufficientDiskSpace` before that stream changes.
 /// Blobs and captured events are not touched. After a failure past the space
 /// check, the steps before it may be applied while `VACUUM` did not run; the
 /// index and the raw streams stay valid. Safe to run again.
@@ -137,12 +151,6 @@ pub fn reclaim_index_with(home: &Path, sealing: RawSealing) -> Result<ReclaimRep
         RawSealing::Keep => RawSealOutcome::NotRequested,
         RawSealing::Seal => RawSealOutcome::Sealed(seal_all_raw_streams(home)?),
     };
-    let extent = read_extent(&conn, &db_path)?;
-    let available_bytes = fs2::available_space(&index_dir).map_err(|source| Error::Io {
-        path: index_dir.clone(),
-        source,
-    })?;
-    ensure_free_space(&db_path, extent.live_bytes(), available_bytes)?;
     let dedupe = compact_dedupe_sidecars(home)?;
     let batch_rerender = rerender_legacy_batch_events(&mut conn, &db_path)?;
     // temp_store_directory is one SQLite setting for the whole process: hold
@@ -159,7 +167,22 @@ pub fn reclaim_index_with(home: &Path, sealing: RawSealing) -> Result<ReclaimRep
         &db_path,
         "INSERT INTO events_fts(events_fts) VALUES('optimize')",
     )?;
-    sql(&conn, &db_path, "VACUUM")?;
+    // The VACUUM rule is checked last, against the live size after every step
+    // above shrank it. Without the space, VACUUM is skipped and reported: the
+    // freed pages stay in the file for later writes, and a later reclaim can
+    // run VACUUM.
+    let extent = read_extent(&conn, &db_path)?;
+    let available_bytes = fs2::available_space(&index_dir).map_err(|source| Error::Io {
+        path: index_dir.clone(),
+        source,
+    })?;
+    let vacuum = match vacuum_decision(extent.live_bytes(), available_bytes) {
+        VacuumOutcome::Vacuumed => {
+            sql(&conn, &db_path, "VACUUM")?;
+            VacuumOutcome::Vacuumed
+        }
+        skipped @ VacuumOutcome::SkippedForSpace { .. } => skipped,
+    };
     checkpoint_truncate(&conn, &db_path)?;
 
     Ok(ReclaimReport {
@@ -169,6 +192,7 @@ pub fn reclaim_index_with(home: &Path, sealing: RawSealing) -> Result<ReclaimRep
         dedupe,
         batch_rerender,
         raw_seal,
+        vacuum,
     })
 }
 
@@ -269,17 +293,16 @@ fn required_free_bytes(live_bytes: u64) -> u64 {
     live_bytes.saturating_mul(VACUUM_FREE_SPACE_FACTOR)
 }
 
-/// Pure space rule: passes when `available_bytes` is at least the requirement.
-/// Returns [`Error::InsufficientDiskSpace`] with both numbers otherwise.
-fn ensure_free_space(path: &Path, live_bytes: u64, available_bytes: u64) -> Result<()> {
+/// Pure space rule of `VACUUM`: run it when `available_bytes` is at least
+/// [`required_free_bytes`] of `live_bytes`, else skip it with both numbers.
+fn vacuum_decision(live_bytes: u64, available_bytes: u64) -> VacuumOutcome {
     let required_bytes = required_free_bytes(live_bytes);
     match available_bytes >= required_bytes {
-        true => Ok(()),
-        false => Err(Error::InsufficientDiskSpace {
-            path: path.to_path_buf(),
+        true => VacuumOutcome::Vacuumed,
+        false => VacuumOutcome::SkippedForSpace {
             required_bytes,
             available_bytes,
-        }),
+        },
     }
 }
 
@@ -542,23 +565,18 @@ mod tests {
     }
 
     #[test]
-    fn free_space_below_requirement_is_insufficient_disk_space() {
-        let error = ensure_free_space(Path::new("/db"), 1000, 1999).unwrap_err();
-        match error {
-            Error::InsufficientDiskSpace {
-                required_bytes,
-                available_bytes,
-                ..
-            } => {
-                assert_eq!(required_bytes, 2000);
-                assert_eq!(available_bytes, 1999);
+    fn vacuum_is_skipped_below_the_requirement_with_both_numbers() {
+        assert_eq!(
+            vacuum_decision(1000, 1999),
+            VacuumOutcome::SkippedForSpace {
+                required_bytes: 2000,
+                available_bytes: 1999,
             }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        );
     }
 
     #[test]
-    fn free_space_equal_to_requirement_passes() {
-        ensure_free_space(Path::new("/db"), 1000, 2000).unwrap();
+    fn vacuum_runs_when_free_space_equals_the_requirement() {
+        assert_eq!(vacuum_decision(1000, 2000), VacuumOutcome::Vacuumed);
     }
 }

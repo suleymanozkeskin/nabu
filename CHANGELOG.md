@@ -5,6 +5,14 @@ in `docs/release-notes.md`.
 
 ## Unreleased
 
+- `nabu reclaim` checks the free space for `VACUUM` last, against the live
+  database size after sealing, sidecar compaction, the batch re-render, and
+  FTS `optimize` shrank it. With too little space, `VACUUM` is skipped and the
+  report states the needed and the available bytes
+  (`VacuumOutcome::SkippedForSpace`) instead of failing the whole run. The
+  check ran first before, so on a 12.4 GB index with 22.5 GB free (24.9 GB
+  needed) none of the space-cheap steps ran.
+
 ## 0.1.17
 
 - `nabu reclaim` decides which calls of an old batch event a twin covers from
