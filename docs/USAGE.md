@@ -657,10 +657,11 @@ Rewrites `index/harness.db` without its free pages. Steps, in order:
 1. Takes the index lock (`index/.index.lock`) and holds it until the end. It waits for a running index pass; hook-triggered index passes skip while it runs and catch up on the next hook. Live hook capture does not use the index, so no event is lost.
 2. Opens the index, which applies pending schema migrations.
 3. Checks free disk space: the volume of `index/` must have at least twice the live database size free, because `VACUUM` writes a temporary copy and a write-ahead log of that size. When it has less, `reclaim` exits with an error that states both numbers, and changes nothing. A full disk would also stop raw capture.
-4. In a build without the `semantic` feature, deletes the rows of `vector_units` and `vector_unit_texts`. These tables stage text for embeddings, and only a semantic build reads them. A semantic build keeps them.
-5. Runs the FTS5 `optimize` command, `VACUUM`, and a truncating WAL checkpoint.
+4. Compacts the dedupe sidecars in `spool/dedupe`: each raw file's sidecar is rewritten at the bucket count that fits its size (1 to 256 files), under that raw file's lock; a stale sidecar is rebuilt from raw; sidecars whose raw file is gone and version 1 `.keys`/`.offsets` files are deleted.
+5. In a build without the `semantic` feature, deletes the rows of `vector_units` and `vector_unit_texts`. These tables stage text for embeddings, and only a semantic build reads them. A semantic build keeps them.
+6. Runs the FTS5 `optimize` command, `VACUUM`, and a truncating WAL checkpoint.
 
-The report states the database size before and after, and what happened to the vector staging rows. Raw files, spool, blobs, and checkpoints are not touched. `reclaim` can run again at any time; on a database without free pages it only rewrites the file.
+The report states the database size before and after, what happened to the vector staging rows, and the sidecar counts with the `spool/dedupe` disk use before and after. Raw files, blobs, and checkpoints are not touched. `reclaim` can run again at any time; on a database without free pages it only rewrites the file.
 
 ### `nabu bench` — micro-benchmark ingest and search
 

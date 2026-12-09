@@ -1,15 +1,21 @@
-//! `nabu reclaim`: return free space inside `index/harness.db` to the disk.
+//! `nabu reclaim`: return free space of derived data to the disk.
 //!
-//! The index is derived state. Reclaim removes only derived data the installed
-//! build does not read, then rewrites the database file with `VACUUM`.
+//! The index and the dedupe sidecars are derived state. Reclaim compacts the
+//! sidecars, removes index data the installed build does not read, then
+//! rewrites the database file with `VACUUM`.
 
 #[cfg(not(feature = "semantic"))]
 use crate::table_exists;
-use crate::{chmod, init_home, open_index, Error, Result};
+use crate::{
+    chmod, compact_dedupe_sidecar, init_home, list_dedupe_sidecar_bases, lock_raw_file, open_index,
+    remove_dedupe_sidecar_base, Error, Result, SidecarCompaction, Tool,
+};
 use fs2::FileExt;
 use rusqlite::Connection;
 use serde::Serialize;
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 /// `VACUUM` can need free space of twice the database: a temporary copy plus
@@ -40,7 +46,31 @@ pub struct ReclaimReport {
     pub database_bytes_before: u64,
     pub database_bytes_after: u64,
     pub vector_staging: VectorStagingOutcome,
+    pub dedupe: DedupeCompactionReport,
 }
+
+/// What reclaim did to the dedupe sidecars in `spool/dedupe`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct DedupeCompactionReport {
+    /// Sidecars whose bucket count already fit their size.
+    pub sidecars_already_compact: u64,
+    /// Sidecars rewritten at the bucket count that fits their size.
+    pub sidecars_rewritten: u64,
+    /// Sidecars that were missing or did not match their raw file, rebuilt
+    /// from it.
+    pub sidecars_rebuilt_from_raw: u64,
+    /// Sidecars whose raw file is gone, deleted.
+    pub orphan_sidecars_removed: u64,
+    /// Version 1 `.keys`/`.offsets` files deleted.
+    pub legacy_files_removed: u64,
+    /// Disk space (allocated blocks) of `spool/dedupe` before and after.
+    pub spool_bytes_before: u64,
+    pub spool_bytes_after: u64,
+}
+
+/// Subdirectory levels under `spool/dedupe`: each sidecar has one
+/// `<base>.buckets` directory of files.
+const DEDUPE_DIR_DEPTH: u32 = 1;
 
 /// Page counts and page size read from the open database.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +89,9 @@ struct DatabaseExtent {
 /// - Opens the index, which applies pending migrations.
 /// - Fails with [`Error::InsufficientDiskSpace`] when the volume holds less
 ///   than twice the live database size. Nothing has changed at that point.
+/// - Compacts every dedupe sidecar under its raw file's lock: rewrites it at
+///   the bucket count that fits its size, rebuilds a stale one from raw,
+///   deletes version 1 `.keys`/`.offsets` files and orphaned sidecars.
 /// - Without the `semantic` feature, deletes all rows of `vector_units` and
 ///   `vector_unit_texts`.
 /// - Runs the FTS `optimize` command, `VACUUM`, and a truncating checkpoint.
@@ -82,6 +115,7 @@ pub fn reclaim_index(home: &Path) -> Result<ReclaimReport> {
         source,
     })?;
     ensure_free_space(&db_path, extent.live_bytes(), available_bytes)?;
+    let dedupe = compact_dedupe_sidecars(home)?;
     point_temp_files_at(&conn, &db_path, &index_dir)?;
 
     let vector_staging = clear_vector_staging(&conn, &db_path)?;
@@ -97,7 +131,108 @@ pub fn reclaim_index(home: &Path) -> Result<ReclaimReport> {
         database_bytes_before,
         database_bytes_after: file_len(&db_path)?,
         vector_staging,
+        dedupe,
     })
+}
+
+/// Compact the dedupe sidecar of every raw file under that raw file's lock,
+/// then delete the sidecars whose raw file is gone. Sidecars are listed before
+/// raw files: a sidecar exists only after its raw file, so a session that
+/// starts during the run is never taken for an orphan.
+fn compact_dedupe_sidecars(home: &Path) -> Result<DedupeCompactionReport> {
+    let dedupe_dir = home.join("spool").join("dedupe");
+    let spool_bytes_before = allocated_bytes(&dedupe_dir, DEDUPE_DIR_DEPTH)?;
+    let sidecar_bases = list_dedupe_sidecar_bases(home)?;
+    let raw_files = list_raw_files(home)?;
+    let (mut already_compact, mut rewritten, mut rebuilt, mut legacy) = (0, 0, 0, 0);
+    for raw_file in &raw_files {
+        let _raw_lock = lock_raw_file(raw_file)?;
+        let (outcome, legacy_removed) = compact_dedupe_sidecar(home, raw_file)?;
+        legacy += legacy_removed;
+        match outcome {
+            SidecarCompaction::AlreadyCompact => already_compact += 1,
+            SidecarCompaction::Rewritten => rewritten += 1,
+            SidecarCompaction::RebuiltFromRaw => rebuilt += 1,
+        }
+    }
+    let raw_bases: HashSet<String> = raw_files
+        .iter()
+        .filter_map(|raw_file| raw_file.file_stem())
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .collect();
+    let mut orphans = 0;
+    for base in sidecar_bases.difference(&raw_bases) {
+        if remove_dedupe_sidecar_base(home, base)? > 0 {
+            orphans += 1;
+        }
+    }
+    Ok(DedupeCompactionReport {
+        sidecars_already_compact: already_compact,
+        sidecars_rewritten: rewritten,
+        sidecars_rebuilt_from_raw: rebuilt,
+        orphan_sidecars_removed: orphans,
+        legacy_files_removed: legacy,
+        spool_bytes_before,
+        spool_bytes_after: allocated_bytes(&dedupe_dir, DEDUPE_DIR_DEPTH)?,
+    })
+}
+
+/// Every `raw/<tool>/*.jsonl` file of the home, sorted.
+fn list_raw_files(home: &Path) -> Result<Vec<std::path::PathBuf>> {
+    let mut raw_files = Vec::new();
+    for tool in Tool::all() {
+        let dir = home.join("raw").join(tool.as_str());
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(source) => return Err(Error::Io { path: dir, source }),
+        };
+        for entry in entries {
+            let path = entry
+                .map_err(|source| Error::Io {
+                    path: dir.clone(),
+                    source,
+                })?
+                .path();
+            if path.extension().and_then(|value| value.to_str()) == Some("jsonl") {
+                raw_files.push(path);
+            }
+        }
+    }
+    raw_files.sort();
+    Ok(raw_files)
+}
+
+/// Disk space (allocated blocks, not apparent size) of the files in `dir` and
+/// its subdirectories down to `depth` levels. A missing directory uses none.
+/// Symlinks are counted as links, not followed.
+fn allocated_bytes(dir: &Path, depth: u32) -> Result<u64> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(source) => {
+            return Err(Error::Io {
+                path: dir.to_path_buf(),
+                source,
+            })
+        }
+    };
+    let mut total = 0;
+    for entry in entries {
+        let entry = entry.map_err(|source| Error::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        let metadata = fs::symlink_metadata(entry.path()).map_err(|source| Error::Io {
+            path: entry.path(),
+            source,
+        })?;
+        total += metadata.blocks() * 512;
+        if metadata.is_dir() && depth > 0 {
+            total += allocated_bytes(&entry.path(), depth - 1)?;
+        }
+    }
+    Ok(total)
 }
 
 impl DatabaseExtent {

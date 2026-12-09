@@ -2065,7 +2065,8 @@ fn dedupe_sidecar_covers_large_session_and_self_heals() {
         payload: &corrupt_event.payload,
     })
     .unwrap();
-    let corrupt_bucket = crate::ingest::dedupe_bucket_index(&corrupt_key).unwrap();
+    let corrupt_bucket =
+        crate::ingest::dedupe_bucket_for_key(&raw_path, &sidecar, &corrupt_key).unwrap();
     fs::write(sidecar.bucket_path(corrupt_bucket), b"sha256:truncated").unwrap();
     let duplicate_after_corruption =
         ingest_hook_event(&home, Tool::Claude, corrupt_payload).unwrap();
@@ -6832,4 +6833,214 @@ fn single_flight_pass_skips_at_once_while_another_pass_holds_the_index_lock() {
     .unwrap();
     assert_eq!(outcome, SingleFlightOutcome::Skipped);
     assert!(started.elapsed() < NO_WAIT_BOUND);
+}
+
+fn claude_prompt_payload(session_id: &str, index: usize) -> Value {
+    json!({
+        "session_id": session_id,
+        "hook_event_name": "UserPromptSubmit",
+        "message_id": format!("{session_id}-{index}"),
+        "prompt": format!("{session_id} marker {index}")
+    })
+}
+
+fn bucket_file_count(sidecar: &DedupeSidecarFiles) -> usize {
+    fs::read_dir(&sidecar.buckets_dir).unwrap().count()
+}
+
+/// Write the sidecar of `raw_path` in the version 2 layout: 256 buckets by the
+/// first byte of the key hash, metadata `schema_version: 2`.
+fn write_version_2_sidecar(home: &Path, raw_path: &Path) {
+    let sidecar = DedupeSidecarFiles::for_raw_file(home, raw_path);
+    let _ = fs::remove_dir_all(&sidecar.buckets_dir);
+    fs::create_dir_all(&sidecar.buckets_dir).unwrap();
+    let mut lengths = vec![0u64; 256];
+    for envelope in raw_envelopes(raw_path) {
+        let bucket = usize::from_str_radix(&envelope.dedupe_key[7..9], 16).unwrap();
+        let line = format!(
+            "{}\t{}\n",
+            envelope.dedupe_key,
+            envelope.raw_offset.unwrap()
+        );
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(sidecar.bucket_path(bucket))
+            .unwrap();
+        std::io::Write::write_all(&mut file, line.as_bytes()).unwrap();
+        lengths[bucket] += line.len() as u64;
+    }
+    let base = raw_path.file_stem().unwrap().to_string_lossy().into_owned();
+    let meta = json!({
+        "schema_version": 2,
+        "raw_len": fs::metadata(raw_path).unwrap().len(),
+        "key_count": raw_line_count(raw_path),
+        "bucket_count": 256,
+        "bucket_lengths": lengths,
+    });
+    fs::write(
+        home.join("spool/dedupe").join(format!("{base}.meta.json")),
+        serde_json::to_vec(&meta).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn bucket_count_parse_accepts_only_powers_of_two_up_to_256() {
+    use crate::ingest::BucketCount;
+    for count in [1, 2, 64, 256] {
+        assert_eq!(BucketCount::parse(count).map(BucketCount::get), Some(count));
+    }
+    for count in [0, 3, 255, 512] {
+        assert_eq!(BucketCount::parse(count), None);
+    }
+}
+
+#[test]
+fn bucket_count_for_entry_bytes_targets_64_kib_per_bucket() {
+    use crate::ingest::BucketCount;
+    let kib = 1024;
+    assert_eq!(BucketCount::for_entry_bytes(0).get(), 1);
+    assert_eq!(BucketCount::for_entry_bytes(64 * kib).get(), 1);
+    assert_eq!(BucketCount::for_entry_bytes(64 * kib + 1).get(), 2);
+    assert_eq!(BucketCount::for_entry_bytes(3 * 64 * kib).get(), 4);
+    assert_eq!(BucketCount::for_entry_bytes(u64::MAX).get(), 256);
+}
+
+#[test]
+fn bucket_of_uses_the_top_bits_of_the_first_hash_byte() {
+    use crate::ingest::BucketCount;
+    let key = format!("sha256:c3{}", "0".repeat(62));
+    let bucket = |count| BucketCount::parse(count).unwrap().bucket_of(&key);
+    assert_eq!(bucket(1), Some(0));
+    assert_eq!(bucket(2), Some(1));
+    assert_eq!(bucket(16), Some(0xc));
+    assert_eq!(bucket(256), Some(0xc3));
+    assert_eq!(
+        BucketCount::parse(256).unwrap().bucket_of("sha256:zz"),
+        None
+    );
+}
+
+#[test]
+fn small_session_sidecar_uses_one_bucket_file() {
+    let temp = tempdir().unwrap();
+    let home = temp.path().join("home");
+    init_home(&home).unwrap();
+    for index in 0..20 {
+        ingest_hook_event(
+            &home,
+            Tool::Claude,
+            claude_prompt_payload("small-sidecar", index),
+        )
+        .unwrap();
+    }
+    let raw_path = canonical_raw_path(&home, Tool::Claude, "small-sidecar");
+    let sidecar = DedupeSidecarFiles::for_raw_file(&home, &raw_path);
+    assert_eq!(bucket_file_count(&sidecar), 1);
+    assert_eq!(dedupe_sidecar_entry_count(&sidecar), 20);
+}
+
+#[test]
+fn sidecar_grows_its_bucket_count_and_keeps_deduplicating() {
+    let temp = tempdir().unwrap();
+    let home = temp.path().join("home");
+    init_home(&home).unwrap();
+    // About 85 bytes per entry: 1,000 entries pass the 64 KiB of one bucket.
+    for index in 0..1_000 {
+        ingest_hook_event(
+            &home,
+            Tool::Claude,
+            claude_prompt_payload("growing-sidecar", index),
+        )
+        .unwrap();
+    }
+    let raw_path = canonical_raw_path(&home, Tool::Claude, "growing-sidecar");
+    let sidecar = DedupeSidecarFiles::for_raw_file(&home, &raw_path);
+    assert_eq!(
+        crate::ingest::dedupe_sidecar_bucket_count(&raw_path, &sidecar),
+        Some(2)
+    );
+    assert_eq!(dedupe_sidecar_entry_count(&sidecar), 1_000);
+    for index in [0, 499, 999] {
+        let again = ingest_hook_event(
+            &home,
+            Tool::Claude,
+            claude_prompt_payload("growing-sidecar", index),
+        )
+        .unwrap();
+        assert!(!again.appended);
+    }
+    assert_eq!(raw_line_count(&raw_path), 1_000);
+}
+
+#[test]
+fn version_2_sidecar_with_256_buckets_keeps_working_without_rebuild() {
+    let temp = tempdir().unwrap();
+    let home = temp.path().join("home");
+    init_home(&home).unwrap();
+    for index in 0..30 {
+        ingest_hook_event(
+            &home,
+            Tool::Claude,
+            claude_prompt_payload("v2-sidecar", index),
+        )
+        .unwrap();
+    }
+    let raw_path = canonical_raw_path(&home, Tool::Claude, "v2-sidecar");
+    write_version_2_sidecar(&home, &raw_path);
+    let sidecar = DedupeSidecarFiles::for_raw_file(&home, &raw_path);
+    let version_2_files = bucket_file_count(&sidecar);
+    assert!(version_2_files > 1);
+
+    let again =
+        ingest_hook_event(&home, Tool::Claude, claude_prompt_payload("v2-sidecar", 7)).unwrap();
+    assert!(!again.appended);
+    let next =
+        ingest_hook_event(&home, Tool::Claude, claude_prompt_payload("v2-sidecar", 30)).unwrap();
+    assert!(next.appended);
+    // Read and extended in its 256-bucket layout, not rebuilt into one bucket.
+    assert_eq!(
+        crate::ingest::dedupe_sidecar_bucket_count(&raw_path, &sidecar),
+        Some(256)
+    );
+    assert_eq!(dedupe_sidecar_entry_count(&sidecar), 31);
+}
+
+#[test]
+fn reclaim_compacts_sidecars_and_removes_orphans_and_version_1_files() {
+    let temp = tempdir().unwrap();
+    let home = temp.path().join("home");
+    init_home(&home).unwrap();
+    for index in 0..30 {
+        ingest_hook_event(
+            &home,
+            Tool::Claude,
+            claude_prompt_payload("compact-me", index),
+        )
+        .unwrap();
+    }
+    let raw_path = canonical_raw_path(&home, Tool::Claude, "compact-me");
+    write_version_2_sidecar(&home, &raw_path);
+    let dedupe_dir = home.join("spool/dedupe");
+    let base = raw_path.file_stem().unwrap().to_string_lossy().into_owned();
+    fs::write(dedupe_dir.join(format!("{base}.keys")), b"old").unwrap();
+    fs::write(dedupe_dir.join(format!("{base}.offsets")), b"old").unwrap();
+    fs::create_dir_all(dedupe_dir.join("claude_gone-session.buckets")).unwrap();
+    fs::write(dedupe_dir.join("claude_gone-session.meta.json"), b"{}").unwrap();
+
+    let report = reclaim_index(&home).unwrap().dedupe;
+
+    assert_eq!(report.sidecars_rewritten, 1);
+    assert_eq!(report.orphan_sidecars_removed, 1);
+    assert_eq!(report.legacy_files_removed, 2);
+    assert!(report.spool_bytes_after < report.spool_bytes_before);
+    let sidecar = DedupeSidecarFiles::for_raw_file(&home, &raw_path);
+    assert_eq!(bucket_file_count(&sidecar), 1);
+    assert!(!dedupe_dir.join(format!("{base}.keys")).exists());
+    assert!(!dedupe_dir.join("claude_gone-session.meta.json").exists());
+    assert!(!dedupe_dir.join("claude_gone-session.buckets").exists());
+    let again =
+        ingest_hook_event(&home, Tool::Claude, claude_prompt_payload("compact-me", 3)).unwrap();
+    assert!(!again.appended);
 }

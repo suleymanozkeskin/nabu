@@ -330,24 +330,22 @@ struct AppendDedupeState {
     pending: Vec<(String, u64)>,
     raw_len: u64,
     key_count: usize,
-    bucket_lengths: Vec<u64>,
+    layout: BucketLayout,
     sidecar: Option<DedupeSidecarFiles>,
 }
 
 impl AppendDedupeState {
     fn from_sidecar(
         events: HashMap<String, ExistingRawEvent>,
-        raw_len: u64,
-        key_count: usize,
-        bucket_lengths: Vec<u64>,
+        meta: SidecarMeta,
         sidecar: DedupeSidecarFiles,
     ) -> Self {
         Self {
             events,
             pending: Vec::new(),
-            raw_len,
-            key_count,
-            bucket_lengths,
+            raw_len: meta.raw_len,
+            key_count: meta.key_count,
+            layout: meta.layout,
             sidecar: Some(sidecar),
         }
     }
@@ -355,7 +353,7 @@ impl AppendDedupeState {
     fn from_snapshot(
         snapshot: RawDedupeSnapshot,
         sidecar: Option<DedupeSidecarFiles>,
-        bucket_lengths: Vec<u64>,
+        layout: BucketLayout,
         lookup_keys: &HashSet<String>,
     ) -> Self {
         let key_count = snapshot.ordered.len();
@@ -369,7 +367,7 @@ impl AppendDedupeState {
             pending: Vec::new(),
             raw_len: snapshot.raw_len,
             key_count,
-            bucket_lengths,
+            layout,
             sidecar,
         }
     }
@@ -390,6 +388,11 @@ impl AppendDedupeState {
         self.key_count = self.key_count.saturating_add(1);
     }
 
+    /// Append the pending entries to the sidecar, give it more buckets when
+    /// its entries outgrew the count ([`BucketCount::for_entry_bytes`]), then
+    /// write the metadata last. On an error the sidecar is dropped for the
+    /// rest of this append; the next append finds the metadata stale and
+    /// rebuilds the sidecar from raw.
     fn flush(&mut self) {
         let Some(sidecar) = self.sidecar.as_ref() else {
             return;
@@ -397,23 +400,16 @@ impl AppendDedupeState {
         if self.pending.is_empty() {
             return;
         }
-        match append_dedupe_sidecar(sidecar, self) {
-            Ok(bucket_lengths) => {
-                self.bucket_lengths = bucket_lengths;
-                if let Err(error) = write_dedupe_sidecar_meta(
-                    sidecar,
-                    self.raw_len,
-                    self.key_count,
-                    &self.bucket_lengths,
-                ) {
-                    eprintln!(
-                        "nabu: dedupe sidecar metadata update failed at {}: {}; future appends will rebuild or fall back to raw",
-                        sidecar.meta.display(),
-                        error
-                    );
-                    self.sidecar = None;
-                    return;
-                }
+        let updated = append_dedupe_sidecar(sidecar, &self.layout, &self.pending)
+            .and_then(|layout| grow_dedupe_sidecar(sidecar, layout))
+            .and_then(|layout| {
+                write_dedupe_sidecar_meta(sidecar, self.raw_len, self.key_count, &layout)?;
+                Ok(layout)
+            });
+        match updated {
+            Ok(layout) => {
+                self.layout = layout;
+                self.pending.clear();
             }
             Err(error) => {
                 eprintln!(
@@ -422,10 +418,8 @@ impl AppendDedupeState {
                     error
                 );
                 self.sidecar = None;
-                return;
             }
         }
-        self.pending.clear();
     }
 }
 
@@ -444,12 +438,12 @@ impl DedupeSidecarFiles {
             .and_then(|value| value.to_str())
             .filter(|value| !value.is_empty())
             .unwrap_or("raw");
-        let dir = home.join("spool").join("dedupe");
+        let dir = dedupe_sidecar_dir(home);
         Self {
-            buckets_dir: dir.join(format!("{base}.buckets")),
-            meta: dir.join(format!("{base}.meta.json")),
-            legacy_keys: dir.join(format!("{base}.keys")),
-            legacy_offsets: dir.join(format!("{base}.offsets")),
+            buckets_dir: dir.join(format!("{base}{BUCKETS_DIR_SUFFIX}")),
+            meta: dir.join(format!("{base}{META_FILE_SUFFIX}")),
+            legacy_keys: dir.join(format!("{base}{LEGACY_KEYS_SUFFIX}")),
+            legacy_offsets: dir.join(format!("{base}{LEGACY_OFFSETS_SUFFIX}")),
         }
     }
 
@@ -462,8 +456,29 @@ impl DedupeSidecarFiles {
     }
 }
 
+/// Directory of every dedupe sidecar of a home.
+fn dedupe_sidecar_dir(home: &Path) -> PathBuf {
+    home.join("spool").join("dedupe")
+}
+
+/// Name suffixes of the entries a sidecar of raw file `<base>.jsonl` has in
+/// [`dedupe_sidecar_dir`]. The `.keys` and `.offsets` files are the version 1
+/// sidecar; this version only deletes them.
+const BUCKETS_DIR_SUFFIX: &str = ".buckets";
+const META_FILE_SUFFIX: &str = ".meta.json";
+const LEGACY_KEYS_SUFFIX: &str = ".keys";
+const LEGACY_OFFSETS_SUFFIX: &str = ".offsets";
+const SIDECAR_ENTRY_SUFFIXES: [&str; 4] = [
+    BUCKETS_DIR_SUFFIX,
+    META_FILE_SUFFIX,
+    LEGACY_KEYS_SUFFIX,
+    LEGACY_OFFSETS_SUFFIX,
+];
+
+/// Sidecar metadata as stored on disk. Only [`parse_sidecar_meta`] turns it
+/// into a [`SidecarMeta`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct DedupeSidecarMeta {
+struct DedupeSidecarMetaFile {
     schema_version: u32,
     raw_len: u64,
     key_count: usize,
@@ -471,8 +486,87 @@ struct DedupeSidecarMeta {
     bucket_lengths: Vec<u64>,
 }
 
-const DEDUPE_SIDECAR_SCHEMA_VERSION: u32 = 2;
-const DEDUPE_BUCKET_COUNT: usize = 256;
+/// Metadata version this build writes: the bucket count varies per sidecar.
+const DEDUPE_SIDECAR_SCHEMA_VERSION: u32 = 3;
+/// Version 2 always had [`DEDUPE_MAX_BUCKET_COUNT`] buckets with the same key
+/// to bucket mapping, so it reads as version 3 with that count.
+const DEDUPE_SIDECAR_FIXED_LAYOUT_VERSION: u32 = 2;
+/// Most buckets a sidecar has: one per value of the first byte of the key hash.
+const DEDUPE_MAX_BUCKET_COUNT: usize = 256;
+/// Entry bytes per bucket file that the bucket count aims for. An append reads
+/// the bucket files of its own keys, so this bounds that read until a sidecar
+/// reaches [`DEDUPE_MAX_BUCKET_COUNT`]. A small session gets one bucket file
+/// instead of up to 256, each of which takes at least one 4 KB disk block.
+const DEDUPE_TARGET_BUCKET_BYTES: u64 = 64 * 1024;
+
+/// Number of bucket files of a sidecar: a power of two from 1 to
+/// [`DEDUPE_MAX_BUCKET_COUNT`]. Only [`BucketCount::parse`] and
+/// [`BucketCount::for_entry_bytes`] build it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct BucketCount(usize);
+
+impl BucketCount {
+    /// `count` when it is a power of two from 1 to [`DEDUPE_MAX_BUCKET_COUNT`].
+    pub(crate) fn parse(count: usize) -> Option<Self> {
+        match count.is_power_of_two() && count <= DEDUPE_MAX_BUCKET_COUNT {
+            true => Some(Self(count)),
+            false => None,
+        }
+    }
+
+    /// Smallest count whose buckets hold [`DEDUPE_TARGET_BUCKET_BYTES`] or
+    /// less on average, at most [`DEDUPE_MAX_BUCKET_COUNT`].
+    pub(crate) fn for_entry_bytes(entry_bytes: u64) -> Self {
+        let wanted = entry_bytes.div_ceil(DEDUPE_TARGET_BUCKET_BYTES).max(1);
+        let capped = wanted.min(DEDUPE_MAX_BUCKET_COUNT as u64) as usize;
+        Self(capped.next_power_of_two())
+    }
+
+    pub(crate) fn get(self) -> usize {
+        self.0
+    }
+
+    /// Bucket of a key: the top log2(count) bits of the first byte of its hash.
+    /// None for a key that is not `sha256:` plus 64 hex digits.
+    pub(crate) fn bucket_of(self, dedupe_key: &str) -> Option<usize> {
+        if !valid_dedupe_key(dedupe_key) {
+            return None;
+        }
+        let first_byte =
+            usize::from_str_radix(&dedupe_key["sha256:".len().."sha256:".len() + 2], 16).ok()?;
+        Some(first_byte >> (8 - self.0.trailing_zeros()))
+    }
+}
+
+/// Bucket count and the byte length of each bucket file;
+/// `lengths.len() == count.get()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BucketLayout {
+    count: BucketCount,
+    lengths: Vec<u64>,
+}
+
+impl BucketLayout {
+    fn empty(count: BucketCount) -> Self {
+        Self {
+            count,
+            lengths: vec![0; count.get()],
+        }
+    }
+
+    fn total_bytes(&self) -> u64 {
+        self.lengths.iter().sum()
+    }
+}
+
+/// Metadata of a sidecar that matches its raw file; only
+/// [`read_dedupe_sidecar_meta`] builds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SidecarMeta {
+    raw_len: u64,
+    key_count: usize,
+    layout: BucketLayout,
+}
 
 fn append_dedupe_state(
     home: &Path,
@@ -492,7 +586,7 @@ fn append_dedupe_state(
             Ok(AppendDedupeState::from_snapshot(
                 read_raw_dedupe_snapshot(raw_file)?,
                 None,
-                zero_bucket_lengths(),
+                BucketLayout::empty(BucketCount::for_entry_bytes(0)),
                 lookup_keys,
             ))
         }
@@ -505,11 +599,11 @@ fn rebuild_dedupe_state(
     lookup_keys: &HashSet<String>,
 ) -> Result<AppendDedupeState> {
     let snapshot = read_raw_dedupe_snapshot(raw_file)?;
-    match write_full_dedupe_sidecar(&sidecar, &snapshot) {
-        Ok(bucket_lengths) => Ok(AppendDedupeState::from_snapshot(
+    match write_dedupe_sidecar(&sidecar, &snapshot.ordered, snapshot.raw_len) {
+        Ok(layout) => Ok(AppendDedupeState::from_snapshot(
             snapshot,
             Some(sidecar),
-            bucket_lengths,
+            layout,
             lookup_keys,
         )),
         Err(error) => {
@@ -521,7 +615,7 @@ fn rebuild_dedupe_state(
             Ok(AppendDedupeState::from_snapshot(
                 snapshot,
                 None,
-                zero_bucket_lengths(),
+                BucketLayout::empty(BucketCount::for_entry_bytes(0)),
                 lookup_keys,
             ))
         }
@@ -533,13 +627,13 @@ fn load_append_dedupe_sidecar(
     sidecar: &DedupeSidecarFiles,
     lookup_keys: &HashSet<String>,
 ) -> Result<Option<AppendDedupeState>> {
-    let Some((meta, raw_len)) = read_dedupe_sidecar_meta(raw_file, sidecar)? else {
+    let Some(meta) = read_dedupe_sidecar_meta(raw_file, sidecar)? else {
         return Ok(None);
     };
     let mut events = HashMap::new();
     let mut buckets = BTreeMap::<usize, HashSet<String>>::new();
     for dedupe_key in lookup_keys {
-        let Some(bucket) = dedupe_bucket_index(dedupe_key) else {
+        let Some(bucket) = meta.layout.count.bucket_of(dedupe_key) else {
             return Ok(None);
         };
         buckets
@@ -549,22 +643,15 @@ fn load_append_dedupe_sidecar(
     }
 
     for (bucket, needed) in buckets {
-        if !load_dedupe_bucket(
-            sidecar,
-            bucket,
-            meta.bucket_lengths[bucket],
-            Some(&needed),
-            &mut events,
-        )? {
+        let Some(entries) = read_bucket_entries(sidecar, &meta.layout, bucket)? else {
             return Ok(None);
-        }
+        };
+        insert_first_offsets(entries, Some(&needed), &mut events);
     }
 
     Ok(Some(AppendDedupeState::from_sidecar(
         events,
-        raw_len,
-        meta.key_count,
-        meta.bucket_lengths,
+        meta,
         sidecar.clone(),
     )))
 }
@@ -573,27 +660,45 @@ pub(crate) fn load_full_dedupe_sidecar_events(
     raw_file: &Path,
     sidecar: &DedupeSidecarFiles,
 ) -> Result<Option<HashMap<String, ExistingRawEvent>>> {
-    let Some((meta, _)) = read_dedupe_sidecar_meta(raw_file, sidecar)? else {
+    let Some(meta) = read_dedupe_sidecar_meta(raw_file, sidecar)? else {
+        return Ok(None);
+    };
+    let Some(entries) = read_sidecar_entries(sidecar, &meta.layout)? else {
         return Ok(None);
     };
     let mut events = HashMap::new();
-    // read_dedupe_sidecar_meta rejects a meta whose bucket_lengths does not
-    // have DEDUPE_BUCKET_COUNT entries, so this visits every bucket once.
-    for (bucket, bucket_length) in meta.bucket_lengths.iter().copied().enumerate() {
-        if !load_dedupe_bucket(sidecar, bucket, bucket_length, None, &mut events)? {
-            return Ok(None);
-        }
-    }
+    insert_first_offsets(entries, None, &mut events);
     if events.len() > meta.key_count {
         return Ok(None);
     }
     Ok(Some(events))
 }
 
+/// Add each entry's offset to `events` unless its key is already there (the
+/// first entry of a key is its first raw line). With `needed`, only those keys.
+fn insert_first_offsets(
+    entries: Vec<(String, u64)>,
+    needed: Option<&HashSet<String>>,
+    events: &mut HashMap<String, ExistingRawEvent>,
+) {
+    for (dedupe_key, raw_offset) in entries {
+        if needed
+            .map(|keys| keys.contains(&dedupe_key))
+            .unwrap_or(true)
+        {
+            events
+                .entry(dedupe_key)
+                .or_insert(ExistingRawEvent { raw_offset });
+        }
+    }
+}
+
+/// The sidecar metadata when it parses and matches the length of `raw_file`.
+/// None when it is missing, unreadable as JSON, or stale.
 fn read_dedupe_sidecar_meta(
     raw_file: &Path,
     sidecar: &DedupeSidecarFiles,
-) -> Result<Option<(DedupeSidecarMeta, u64)>> {
+) -> Result<Option<SidecarMeta>> {
     let raw_len = match fs::metadata(raw_file) {
         Ok(metadata) => metadata.len(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
@@ -614,43 +719,78 @@ fn read_dedupe_sidecar_meta(
             })
         }
     };
-    let Ok(meta) = serde_json::from_slice::<DedupeSidecarMeta>(&meta_bytes) else {
+    let Ok(meta_file) = serde_json::from_slice::<DedupeSidecarMetaFile>(&meta_bytes) else {
         return Ok(None);
     };
-    if meta.schema_version != DEDUPE_SIDECAR_SCHEMA_VERSION
-        || meta.raw_len != raw_len
-        || meta.bucket_count != DEDUPE_BUCKET_COUNT
-        || meta.bucket_lengths.len() != DEDUPE_BUCKET_COUNT
-    {
-        return Ok(None);
-    }
-
-    Ok(Some((meta, raw_len)))
+    Ok(parse_sidecar_meta(meta_file, raw_len))
 }
 
-fn load_dedupe_bucket(
+/// Validate stored metadata against the raw file length. Version 3 needs a
+/// [`BucketCount`]; version 2 needs exactly [`DEDUPE_MAX_BUCKET_COUNT`].
+fn parse_sidecar_meta(meta_file: DedupeSidecarMetaFile, raw_len: u64) -> Option<SidecarMeta> {
+    let count = match meta_file.schema_version {
+        DEDUPE_SIDECAR_SCHEMA_VERSION => BucketCount::parse(meta_file.bucket_count)?,
+        DEDUPE_SIDECAR_FIXED_LAYOUT_VERSION
+            if meta_file.bucket_count == DEDUPE_MAX_BUCKET_COUNT =>
+        {
+            BucketCount::parse(meta_file.bucket_count)?
+        }
+        _ => return None,
+    };
+    if meta_file.raw_len != raw_len || meta_file.bucket_lengths.len() != count.get() {
+        return None;
+    }
+    Some(SidecarMeta {
+        raw_len,
+        key_count: meta_file.key_count,
+        layout: BucketLayout {
+            count,
+            lengths: meta_file.bucket_lengths,
+        },
+    })
+}
+
+/// Every entry of a sidecar, bucket by bucket in file order, so the entries of
+/// one key keep their order. None when a bucket file does not match `layout`.
+fn read_sidecar_entries(
     sidecar: &DedupeSidecarFiles,
+    layout: &BucketLayout,
+) -> Result<Option<Vec<(String, u64)>>> {
+    let mut entries = Vec::new();
+    for bucket in 0..layout.count.get() {
+        let Some(bucket_entries) = read_bucket_entries(sidecar, layout, bucket)? else {
+            return Ok(None);
+        };
+        entries.extend(bucket_entries);
+    }
+    Ok(Some(entries))
+}
+
+/// The entries of one bucket file. None when its length differs from the
+/// layout, a line does not parse, or a key belongs to another bucket.
+fn read_bucket_entries(
+    sidecar: &DedupeSidecarFiles,
+    layout: &BucketLayout,
     bucket: usize,
-    expected_len: u64,
-    needed: Option<&HashSet<String>>,
-    events: &mut HashMap<String, ExistingRawEvent>,
-) -> Result<bool> {
+) -> Result<Option<Vec<(String, u64)>>> {
+    let expected_len = layout.lengths[bucket];
     let path = sidecar.bucket_path(bucket);
     match fs::metadata(&path) {
         Ok(metadata) if metadata.len() == expected_len => {}
-        Ok(_) => return Ok(false),
+        Ok(_) => return Ok(None),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound && expected_len == 0 => {
-            return Ok(true)
+            return Ok(Some(Vec::new()))
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(source) => return Err(Error::Io { path, source }),
     }
-    let file = match File::open(&path) {
-        Ok(file) => file,
-        Err(source) => return Err(Error::Io { path, source }),
-    };
+    let file = File::open(&path).map_err(|source| Error::Io {
+        path: path.clone(),
+        source,
+    })?;
     let mut reader = BufReader::new(file);
     let mut line = String::new();
+    let mut entries = Vec::new();
     loop {
         line.clear();
         let bytes = reader.read_line(&mut line).map_err(|source| Error::Io {
@@ -661,18 +801,14 @@ fn load_dedupe_bucket(
             break;
         }
         let Some((dedupe_key, raw_offset)) = parse_dedupe_bucket_entry(line.trim_end()) else {
-            return Ok(false);
+            return Ok(None);
         };
-        if dedupe_bucket_index(dedupe_key) != Some(bucket) {
-            return Ok(false);
+        if layout.count.bucket_of(dedupe_key) != Some(bucket) {
+            return Ok(None);
         }
-        if needed.map(|keys| keys.contains(dedupe_key)).unwrap_or(true) {
-            events
-                .entry(dedupe_key.to_string())
-                .or_insert(ExistingRawEvent { raw_offset });
-        }
+        entries.push((dedupe_key.to_string(), raw_offset));
     }
-    Ok(true)
+    Ok(Some(entries))
 }
 
 fn parse_dedupe_bucket_entry(line: &str) -> Option<(&str, u64)> {
@@ -733,10 +869,36 @@ pub(crate) fn read_raw_dedupe_snapshot(raw_file: &Path) -> Result<RawDedupeSnaps
     })
 }
 
-fn write_full_dedupe_sidecar(
+/// Replace the sidecar with `entries` (one per raw line, in raw order) at the
+/// bucket count that fits their size, writing the metadata last. Returns the
+/// layout of the new bucket files.
+fn write_dedupe_sidecar(
     sidecar: &DedupeSidecarFiles,
-    snapshot: &RawDedupeSnapshot,
-) -> Result<Vec<u64>> {
+    entries: &[(String, u64)],
+    raw_len: u64,
+) -> Result<BucketLayout> {
+    let count = BucketCount::for_entry_bytes(entry_bytes(entries));
+    let layout = write_dedupe_buckets(sidecar, entries, count)?;
+    write_dedupe_sidecar_meta(sidecar, raw_len, entries.len(), &layout)?;
+    Ok(layout)
+}
+
+/// Bytes the bucket lines of `entries` take.
+fn entry_bytes(entries: &[(String, u64)]) -> u64 {
+    entries
+        .iter()
+        .map(|(dedupe_key, raw_offset)| dedupe_bucket_entry(dedupe_key, *raw_offset).len() as u64)
+        .sum()
+}
+
+/// Delete the bucket directory and write `entries` into `count` new bucket
+/// files. Does not write the metadata: until the caller does, the old
+/// metadata no longer matches and readers rebuild from raw.
+fn write_dedupe_buckets(
+    sidecar: &DedupeSidecarFiles,
+    entries: &[(String, u64)],
+    count: BucketCount,
+) -> Result<BucketLayout> {
     let Some(parent) = sidecar.meta.parent() else {
         return Err(Error::Validation(
             "dedupe sidecar has no parent".to_string(),
@@ -754,55 +916,15 @@ fn write_full_dedupe_sidecar(
         }
     }
     create_dir_0700(&sidecar.buckets_dir)?;
-
-    let mut bucket_lengths = zero_bucket_lengths();
-    let mut bucket_files = (0..DEDUPE_BUCKET_COUNT)
-        .map(|_| None)
-        .collect::<Vec<Option<File>>>();
-    for (dedupe_key, raw_offset) in &snapshot.ordered {
-        let Some(bucket) = dedupe_bucket_index(dedupe_key) else {
-            return Err(Error::Validation(format!(
-                "invalid dedupe key in raw snapshot: {dedupe_key}"
-            )));
-        };
-        if bucket_files[bucket].is_none() {
-            let path = sidecar.bucket_path(bucket);
-            let file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-                .map_err(|source| Error::Io {
-                    path: path.clone(),
-                    source,
-                })?;
-            chmod(&path, 0o600)?;
-            bucket_files[bucket] = Some(file);
-        }
-        let entry = dedupe_bucket_entry(dedupe_key, *raw_offset);
-        if let Some(file) = bucket_files[bucket].as_mut() {
-            file.write_all(entry.as_bytes())
-                .map_err(|source| Error::Io {
-                    path: sidecar.bucket_path(bucket),
-                    source,
-                })?;
-        }
-        bucket_lengths[bucket] = bucket_lengths[bucket].saturating_add(entry.len() as u64);
-    }
-    drop(bucket_files);
-
-    write_dedupe_sidecar_meta(
-        sidecar,
-        snapshot.raw_len,
-        snapshot.ordered.len(),
-        &bucket_lengths,
-    )?;
-    Ok(bucket_lengths)
+    append_bucket_entries(sidecar, BucketLayout::empty(count), entries)
 }
 
+/// Append `pending` to the bucket files of `layout`; returns the new layout.
 fn append_dedupe_sidecar(
     sidecar: &DedupeSidecarFiles,
-    state: &AppendDedupeState,
-) -> Result<Vec<u64>> {
+    layout: &BucketLayout,
+    pending: &[(String, u64)],
+) -> Result<BucketLayout> {
     let Some(parent) = sidecar.meta.parent() else {
         return Err(Error::Validation(
             "dedupe sidecar has no parent".to_string(),
@@ -810,25 +932,27 @@ fn append_dedupe_sidecar(
     };
     create_dir_0700(parent)?;
     create_dir_0700(&sidecar.buckets_dir)?;
+    append_bucket_entries(sidecar, layout.clone(), pending)
+}
 
-    let mut bucket_lengths = state.bucket_lengths.clone();
-    if bucket_lengths.len() != DEDUPE_BUCKET_COUNT {
-        return Err(Error::Validation(
-            "dedupe sidecar bucket metadata is invalid".to_string(),
-        ));
-    }
-    let mut pending_by_bucket = BTreeMap::<usize, Vec<&(String, u64)>>::new();
-    for entry in &state.pending {
-        let Some(bucket) = dedupe_bucket_index(&entry.0) else {
+/// Append each entry to the bucket file of its key under `layout.count`.
+/// Returns `layout` with the new bucket lengths.
+fn append_bucket_entries(
+    sidecar: &DedupeSidecarFiles,
+    mut layout: BucketLayout,
+    entries: &[(String, u64)],
+) -> Result<BucketLayout> {
+    let mut entries_by_bucket = BTreeMap::<usize, Vec<&(String, u64)>>::new();
+    for entry in entries {
+        let Some(bucket) = layout.count.bucket_of(&entry.0) else {
             return Err(Error::Validation(format!(
-                "invalid pending dedupe key: {}",
+                "invalid dedupe key: {}",
                 entry.0
             )));
         };
-        pending_by_bucket.entry(bucket).or_default().push(entry);
+        entries_by_bucket.entry(bucket).or_default().push(entry);
     }
-
-    for (bucket, entries) in pending_by_bucket {
+    for (bucket, bucket_entries) in entries_by_bucket {
         let path = sidecar.bucket_path(bucket);
         let mut file = OpenOptions::new()
             .create(true)
@@ -838,32 +962,49 @@ fn append_dedupe_sidecar(
                 path: path.clone(),
                 source,
             })?;
-        for (dedupe_key, raw_offset) in entries {
-            let entry = dedupe_bucket_entry(dedupe_key, *raw_offset);
-            file.write_all(entry.as_bytes())
+        for (dedupe_key, raw_offset) in bucket_entries {
+            let line = dedupe_bucket_entry(dedupe_key, *raw_offset);
+            file.write_all(line.as_bytes())
                 .map_err(|source| Error::Io {
                     path: path.clone(),
                     source,
                 })?;
-            bucket_lengths[bucket] = bucket_lengths[bucket].saturating_add(entry.len() as u64);
+            layout.lengths[bucket] = layout.lengths[bucket].saturating_add(line.len() as u64);
         }
         chmod(&path, 0o600)?;
     }
-    Ok(bucket_lengths)
+    Ok(layout)
+}
+
+/// Re-bucket a sidecar whose entries outgrew its bucket count. Reads the
+/// entries from the sidecar's own bucket files, not from raw. Returns the
+/// layout the bucket files have afterwards; the caller writes the metadata.
+fn grow_dedupe_sidecar(sidecar: &DedupeSidecarFiles, layout: BucketLayout) -> Result<BucketLayout> {
+    let wanted = BucketCount::for_entry_bytes(layout.total_bytes());
+    if wanted <= layout.count {
+        return Ok(layout);
+    }
+    let Some(entries) = read_sidecar_entries(sidecar, &layout)? else {
+        return Err(Error::Validation(format!(
+            "dedupe sidecar {} does not match its bucket lengths",
+            sidecar.buckets_dir.display()
+        )));
+    };
+    write_dedupe_buckets(sidecar, &entries, wanted)
 }
 
 fn write_dedupe_sidecar_meta(
     sidecar: &DedupeSidecarFiles,
     raw_len: u64,
     key_count: usize,
-    bucket_lengths: &[u64],
+    layout: &BucketLayout,
 ) -> Result<()> {
-    let meta = DedupeSidecarMeta {
+    let meta = DedupeSidecarMetaFile {
         schema_version: DEDUPE_SIDECAR_SCHEMA_VERSION,
         raw_len,
         key_count,
-        bucket_count: DEDUPE_BUCKET_COUNT,
-        bucket_lengths: bucket_lengths.to_vec(),
+        bucket_count: layout.count.get(),
+        bucket_lengths: layout.lengths.clone(),
     };
     let bytes = serde_json::to_vec_pretty(&meta)?;
     fs::write(&sidecar.meta, bytes).map_err(|source| Error::Io {
@@ -873,19 +1014,183 @@ fn write_dedupe_sidecar_meta(
     chmod(&sidecar.meta, 0o600)
 }
 
-pub(crate) fn dedupe_bucket_index(dedupe_key: &str) -> Option<usize> {
-    if !valid_dedupe_key(dedupe_key) {
-        return None;
-    }
-    usize::from_str_radix(&dedupe_key["sha256:".len().."sha256:".len() + 2], 16).ok()
-}
-
 fn dedupe_bucket_entry(dedupe_key: &str, raw_offset: u64) -> String {
     format!("{dedupe_key}\t{raw_offset}\n")
 }
 
-fn zero_bucket_lengths() -> Vec<u64> {
-    vec![0; DEDUPE_BUCKET_COUNT]
+/// Bucket of `dedupe_key` in the sidecar of `raw_file`, from its metadata.
+#[cfg(test)]
+pub(crate) fn dedupe_bucket_for_key(
+    raw_file: &Path,
+    sidecar: &DedupeSidecarFiles,
+    dedupe_key: &str,
+) -> Option<usize> {
+    read_dedupe_sidecar_meta(raw_file, sidecar)
+        .ok()??
+        .layout
+        .count
+        .bucket_of(dedupe_key)
+}
+
+/// Bucket count of the sidecar of `raw_file`, from its metadata.
+#[cfg(test)]
+pub(crate) fn dedupe_sidecar_bucket_count(
+    raw_file: &Path,
+    sidecar: &DedupeSidecarFiles,
+) -> Option<usize> {
+    Some(
+        read_dedupe_sidecar_meta(raw_file, sidecar)
+            .ok()??
+            .layout
+            .count
+            .get(),
+    )
+}
+
+/// What [`compact_dedupe_sidecar`] did to the sidecar of one raw file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SidecarCompaction {
+    /// It matched its raw file and its bucket count already fit its size.
+    AlreadyCompact,
+    /// It matched its raw file; rewritten at the bucket count that fits.
+    Rewritten,
+    /// It was missing or did not match its raw file; rebuilt from raw.
+    RebuiltFromRaw,
+}
+
+/// Make the sidecar of `raw_file` match it at the bucket count that fits its
+/// size, and delete the version 1 `.keys`/`.offsets` files. Returns the outcome
+/// and the number of version 1 files deleted. The caller holds the raw file's
+/// lock ([`lock_raw_file`]), so no append runs at the same time.
+pub(crate) fn compact_dedupe_sidecar(
+    home: &Path,
+    raw_file: &Path,
+) -> Result<(SidecarCompaction, u64)> {
+    let sidecar = DedupeSidecarFiles::for_raw_file(home, raw_file);
+    let legacy_removed = remove_files_if_present(&[&sidecar.legacy_keys, &sidecar.legacy_offsets])?;
+    let outcome = match read_dedupe_sidecar_meta(raw_file, &sidecar)? {
+        Some(meta) => compact_matching_sidecar(raw_file, &sidecar, meta)?,
+        None => {
+            rebuild_sidecar_from_raw(raw_file, &sidecar)?;
+            SidecarCompaction::RebuiltFromRaw
+        }
+    };
+    Ok((outcome, legacy_removed))
+}
+
+fn compact_matching_sidecar(
+    raw_file: &Path,
+    sidecar: &DedupeSidecarFiles,
+    meta: SidecarMeta,
+) -> Result<SidecarCompaction> {
+    let wanted = BucketCount::for_entry_bytes(meta.layout.total_bytes());
+    if wanted == meta.layout.count {
+        return Ok(SidecarCompaction::AlreadyCompact);
+    }
+    match read_sidecar_entries(sidecar, &meta.layout)? {
+        Some(entries) => {
+            let layout = write_dedupe_buckets(sidecar, &entries, wanted)?;
+            write_dedupe_sidecar_meta(sidecar, meta.raw_len, meta.key_count, &layout)?;
+            Ok(SidecarCompaction::Rewritten)
+        }
+        None => {
+            rebuild_sidecar_from_raw(raw_file, sidecar)?;
+            Ok(SidecarCompaction::RebuiltFromRaw)
+        }
+    }
+}
+
+fn rebuild_sidecar_from_raw(raw_file: &Path, sidecar: &DedupeSidecarFiles) -> Result<()> {
+    let snapshot = read_raw_dedupe_snapshot(raw_file)?;
+    write_dedupe_sidecar(sidecar, &snapshot.ordered, snapshot.raw_len).map(|_| ())
+}
+
+/// Delete each existing file; returns how many existed.
+fn remove_files_if_present(paths: &[&Path]) -> Result<u64> {
+    let mut removed = 0;
+    for path in paths {
+        match fs::remove_file(path) {
+            Ok(()) => removed += 1,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(Error::Io {
+                    path: path.to_path_buf(),
+                    source,
+                })
+            }
+        }
+    }
+    Ok(removed)
+}
+
+/// The raw file stems (`<base>` of `<base>.jsonl`) that have an entry in the
+/// sidecar directory. Entries with another suffix are not sidecar entries and
+/// are not listed.
+pub(crate) fn list_dedupe_sidecar_bases(home: &Path) -> Result<HashSet<String>> {
+    let dir = dedupe_sidecar_dir(home);
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(HashSet::new()),
+        Err(source) => return Err(Error::Io { path: dir, source }),
+    };
+    let mut bases = HashSet::new();
+    for entry in entries {
+        let entry = entry.map_err(|source| Error::Io {
+            path: dir.clone(),
+            source,
+        })?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(base) = SIDECAR_ENTRY_SUFFIXES
+            .iter()
+            .find_map(|suffix| name.strip_suffix(suffix))
+        {
+            bases.insert(base.to_string());
+        }
+    }
+    Ok(bases)
+}
+
+/// Delete every sidecar entry of raw file stem `base`; returns how many
+/// entries existed. For a sidecar whose raw file is gone.
+pub(crate) fn remove_dedupe_sidecar_base(home: &Path, base: &str) -> Result<u64> {
+    let dir = dedupe_sidecar_dir(home);
+    let mut removed = 0;
+    for suffix in SIDECAR_ENTRY_SUFFIXES {
+        let path = dir.join(format!("{base}{suffix}"));
+        let result = match suffix == BUCKETS_DIR_SUFFIX {
+            true => fs::remove_dir_all(&path),
+            false => fs::remove_file(&path),
+        };
+        match result {
+            Ok(()) => removed += 1,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => return Err(Error::Io { path, source }),
+        }
+    }
+    Ok(removed)
+}
+
+/// Open the lock file of `raw_file` and wait for its exclusive lock, as every
+/// appender does. The lock is released when the returned file drops.
+pub(crate) fn lock_raw_file(raw_file: &Path) -> Result<File> {
+    let lock_path = lock_path_for_raw_file(raw_file);
+    let lock_file = OpenOptions::new()
+        .create(true)
+        // Lock sentinel: content is never written, so do not truncate.
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|source| Error::Io {
+            path: lock_path.clone(),
+            source,
+        })?;
+    chmod(&lock_path, 0o600)?;
+    lock_file.lock_exclusive().map_err(|source| Error::Io {
+        path: lock_path,
+        source,
+    })?;
+    Ok(lock_file)
 }
 
 pub(crate) fn remove_dedupe_sidecar_for_raw_file(raw_file: &Path) -> Result<()> {
