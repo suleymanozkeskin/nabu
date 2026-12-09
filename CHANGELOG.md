@@ -5,6 +5,8 @@ in `docs/release-notes.md`.
 
 ## Unreleased
 
+## 0.1.13
+
 - Size the dedupe sidecar of each raw file to its content. A sidecar now has
   1 to 256 bucket files (a power of two, about 64 KiB of entries per bucket)
   instead of always up to 256: one hook append still reads only the buckets of
