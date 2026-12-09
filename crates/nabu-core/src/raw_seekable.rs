@@ -179,10 +179,9 @@ pub(crate) fn read_seek_table(file: &mut File, path: &Path) -> Result<SeekTable>
         return Err(corrupt(path, RawStreamProblem::SeekTableTruncated));
     }
     let mut table = SeekTable::empty();
-    for entry in table_bytes[SKIPPABLE_HEADER_LEN as usize..]
-        .chunks_exact(SEEK_TABLE_ENTRY_LEN as usize)
-        .take(frame_count as usize)
-    {
+    let (entries, _) = table_bytes[SKIPPABLE_HEADER_LEN as usize..]
+        .as_chunks::<{ SEEK_TABLE_ENTRY_LEN as usize }>();
+    for entry in entries.iter().take(frame_count as usize) {
         let frame = SeekFrame {
             compressed_offset: table.compressed_len(),
             compressed_size: u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]),
