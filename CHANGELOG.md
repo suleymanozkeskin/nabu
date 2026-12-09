@@ -5,6 +5,8 @@ in `docs/release-notes.md`.
 
 ## Unreleased
 
+## 0.1.17
+
 - `nabu reclaim` decides which calls of an old batch event a twin covers from
   one in-memory set of all `tool.result` twins (128-bit digests of tool,
   session, and tool call id, read in one pass over
