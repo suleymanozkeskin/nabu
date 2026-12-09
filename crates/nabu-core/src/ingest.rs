@@ -10,6 +10,7 @@ use crate::{
     sanitize_session_id, string_pointer, AppendReport, DedupeParts, Error, EventEnvelope,
     FileIngestReport, InitReport, Result, Source, Tool, MAX_INLINE_ENVELOPE_BYTES, SCHEMA_VERSION,
 };
+use crate::{append_target, logical_len, raw_stream_exists, RawStreamReader};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -214,16 +215,18 @@ pub(crate) fn append_envelopes_locked(
     raw_file: &Path,
     events: Vec<EventEnvelope>,
 ) -> Result<Vec<AppendReport>> {
+    // A sealed stream appends to its tail; offsets stay logical.
+    let target = append_target(raw_file)?;
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
         .read(true)
-        .open(raw_file)
+        .open(&target.path)
         .map_err(|source| Error::Io {
-            path: raw_file.to_path_buf(),
+            path: target.path.clone(),
             source,
         })?;
-    chmod(raw_file, 0o600)?;
+    chmod(&target.path, 0o600)?;
 
     let mut keyed_events = Vec::with_capacity(events.len());
     let mut lookup_keys = HashSet::with_capacity(events.len());
@@ -241,13 +244,14 @@ pub(crate) fn append_envelopes_locked(
     }
 
     let mut dedupe_state = append_dedupe_state(home, raw_file, &lookup_keys)?;
-    let mut raw_offset = file
-        .metadata()
-        .map_err(|source| Error::Io {
-            path: raw_file.to_path_buf(),
-            source,
-        })?
-        .len();
+    let mut raw_offset = target.logical_base
+        + file
+            .metadata()
+            .map_err(|source| Error::Io {
+                path: target.path.clone(),
+                source,
+            })?
+            .len();
     let mut reports = Vec::with_capacity(keyed_events.len());
 
     for mut envelope in keyed_events {
@@ -270,11 +274,11 @@ pub(crate) fn append_envelopes_locked(
 
         let line = serde_json::to_vec(&envelope)?;
         file.write_all(&line).map_err(|source| Error::Io {
-            path: raw_file.to_path_buf(),
+            path: target.path.clone(),
             source,
         })?;
         file.write_all(b"\n").map_err(|source| Error::Io {
-            path: raw_file.to_path_buf(),
+            path: target.path.clone(),
             source,
         })?;
 
@@ -699,16 +703,8 @@ fn read_dedupe_sidecar_meta(
     raw_file: &Path,
     sidecar: &DedupeSidecarFiles,
 ) -> Result<Option<SidecarMeta>> {
-    let raw_len = match fs::metadata(raw_file) {
-        Ok(metadata) => metadata.len(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
-        Err(source) => {
-            return Err(Error::Io {
-                path: raw_file.to_path_buf(),
-                source,
-            })
-        }
-    };
+    // The uncompressed length: a sealed stream has no plain file of it.
+    let raw_len = logical_len(raw_file)?;
     let meta_bytes = match fs::read(&sidecar.meta) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -828,15 +824,11 @@ fn valid_dedupe_key(value: &str) -> bool {
 }
 
 pub(crate) fn read_raw_dedupe_snapshot(raw_file: &Path) -> Result<RawDedupeSnapshot> {
-    if !raw_file.exists() {
+    if !raw_stream_exists(raw_file)? {
         return Ok(RawDedupeSnapshot::empty(0));
     }
 
-    let file = File::open(raw_file).map_err(|source| Error::Io {
-        path: raw_file.to_path_buf(),
-        source,
-    })?;
-    let mut reader = BufReader::new(file);
+    let mut reader = BufReader::new(RawStreamReader::open(raw_file)?);
     let mut line = String::new();
     let mut raw_offset = 0u64;
     let mut events = HashMap::new();

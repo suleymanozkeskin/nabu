@@ -2,11 +2,11 @@
 //! stored event envelopes by pointer, line, or byte offset.
 
 use crate::{
-    open_index, resolved_payload_for_envelope, Error, EventEnvelope, NotFound, Result, Tool,
+    open_index, resolved_payload_for_envelope, Error, EventEnvelope, NotFound, RawStreamReader,
+    Result, Tool,
 };
 use rusqlite::OptionalExtension;
 use serde_json::Value;
-use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -32,11 +32,7 @@ pub(crate) fn session_raw_file(home: &Path, tool: Tool, session_id: &str) -> Res
 }
 
 pub(crate) fn read_raw_line(path: &Path, requested_line: i64) -> Result<String> {
-    let file = File::open(path).map_err(|source| Error::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let reader = BufReader::new(file);
+    let reader = BufReader::new(RawStreamReader::open(path)?);
     for (index, line) in reader.lines().enumerate() {
         let line = line.map_err(|source| Error::Io {
             path: path.to_path_buf(),
@@ -72,17 +68,15 @@ pub(crate) fn raw_envelope_for_line_scan(raw_path: &Path, raw_line: i64) -> Resu
     Ok(serde_json::from_str(raw_text.trim_end())?)
 }
 
-pub(crate) fn open_raw_offset_reader(raw_path: &Path) -> Result<BufReader<File>> {
-    let file = File::open(raw_path).map_err(|source| Error::Io {
-        path: raw_path.to_path_buf(),
-        source,
-    })?;
-    Ok(BufReader::new(file))
+/// A buffered reader of the raw stream `raw_path` (plain or sealed), by
+/// logical offset.
+pub(crate) fn open_raw_offset_reader(raw_path: &Path) -> Result<BufReader<RawStreamReader>> {
+    Ok(BufReader::new(RawStreamReader::open(raw_path)?))
 }
 
 pub(crate) fn read_raw_envelope_at_offset(
     raw_path: &Path,
-    reader: &mut BufReader<File>,
+    reader: &mut BufReader<RawStreamReader>,
     raw_offset: i64,
 ) -> Result<Option<EventEnvelope>> {
     let Ok(offset) = u64::try_from(raw_offset) else {

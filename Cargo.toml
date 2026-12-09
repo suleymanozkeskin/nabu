@@ -37,6 +37,7 @@ serde_json = "1"
 sha2 = "0.10"
 sqlite-vec = "=0.1.9"
 tempfile = "3"
+zstd = "0.14"
 thiserror = "2"
 time = { version = "0.3", features = ["formatting", "parsing"] }
 proptest = "1"

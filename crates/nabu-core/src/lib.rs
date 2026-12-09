@@ -73,7 +73,7 @@ pub(crate) use semantic::{
 };
 
 mod error;
-pub use error::{Error, NotFound, Result};
+pub use error::{Error, NotFound, RawStreamProblem, Result};
 
 mod event;
 pub use event::{
@@ -123,8 +123,15 @@ pub(crate) use batch_render::{
     batch_search_document, batch_tool_calls, record_batch_render, rerender_legacy_batch_events,
     uncovered_batch_calls, IndexedDocuments,
 };
+mod raw_maintenance;
+pub(crate) use raw_maintenance::seal_all_raw_streams;
+pub use raw_maintenance::{
+    unseal_raw, RawSealOutcome, RawSealReport, RawSealing, UnsealReport, UnsealScope,
+};
 mod reclaim;
-pub use reclaim::{reclaim_index, DedupeCompactionReport, ReclaimReport, VectorStagingOutcome};
+pub use reclaim::{
+    reclaim_index, reclaim_index_with, DedupeCompactionReport, ReclaimReport, VectorStagingOutcome,
+};
 
 mod doctor;
 pub use doctor::{
@@ -211,6 +218,13 @@ pub use memory::{
 mod provenance;
 pub(crate) use provenance::extract_refs;
 
+mod raw_seekable;
+mod raw_stream;
+pub(crate) use raw_stream::{
+    append_target, list_raw_streams, logical_len, raw_stream_exists, raw_stream_metadata,
+    remove_raw_stream_files, seal_raw_stream, unseal_raw_stream, RawStreamReader, SealOutcome,
+    UnsealOutcome,
+};
 mod raw;
 pub(crate) use raw::{
     open_raw_offset_reader, payload_for_raw_pointer, raw_envelope_for_line_scan,

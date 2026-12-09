@@ -1998,7 +1998,9 @@ fn mcp_error_code(value: &nabu_core::Error) -> &'static str {
             "PERMISSION_DENIED"
         }
         nabu_core::Error::Io { .. } => "STORAGE_UNAVAILABLE",
-        nabu_core::Error::InsufficientDiskSpace { .. } => "STORAGE_UNAVAILABLE",
+        nabu_core::Error::InsufficientDiskSpace { .. } | nabu_core::Error::RawStream { .. } => {
+            "STORAGE_UNAVAILABLE"
+        }
         nabu_core::Error::Sqlite { .. } | nabu_core::Error::IndexBusy { .. } => "INDEX_UNAVAILABLE",
         nabu_core::Error::Json(_) => "VALIDATION_ERROR",
         nabu_core::Error::TimeFormat(_) => "INTERNAL_ERROR",
@@ -2020,6 +2022,9 @@ fn mcp_error_message(value: &nabu_core::Error) -> String {
         nabu_core::Error::Io { .. } => "filesystem error while accessing nabu storage".to_string(),
         nabu_core::Error::InsufficientDiskSpace { .. } => {
             "not enough free disk space for nabu storage".to_string()
+        }
+        nabu_core::Error::RawStream { problem, .. } => {
+            format!("a nabu raw stream is unreadable: {problem}")
         }
         nabu_core::Error::Sqlite { source, .. } => {
             format!("sqlite index error while accessing nabu index: {source}")

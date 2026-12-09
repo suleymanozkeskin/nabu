@@ -47,6 +47,13 @@ pub enum Error {
         path: PathBuf,
         waited: std::time::Duration,
     },
+    /// The files of a raw stream do not form a readable stream, or a seal
+    /// or unseal found a state it must not change. Nothing was changed.
+    #[error("raw stream {path} is unreadable: {problem}")]
+    RawStream {
+        path: PathBuf,
+        problem: RawStreamProblem,
+    },
     #[error("semantic search unavailable: {0}")]
     SemanticUnavailable(String),
     #[error("json error: {0}")]
@@ -99,4 +106,27 @@ impl std::fmt::Display for NotFound {
             },
         }
     }
+}
+
+/// Why a raw stream could not be read, sealed, or unsealed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RawStreamProblem {
+    #[error("its manifest does not parse or has an unknown format")]
+    ManifestUnreadable,
+    #[error("its sealed file has no seek table")]
+    SeekTableMissing,
+    #[error("its seek table does not match the sealed file")]
+    SeekTableTruncated,
+    #[error(
+        "a frame does not decompress to the size its seek table states, or its checksum fails"
+    )]
+    FrameUnreadable,
+    #[error("a frame is larger than the seekable format allows (4 GiB)")]
+    FrameTooLarge,
+    #[error("a seal replaced its files on every attempt to open them")]
+    ChangedWhileOpening,
+    #[error("a new sealed file does not decompress to the bytes it was made from")]
+    SealVerificationFailed,
+    #[error("a plain file next to the sealed stream holds bytes the stream does not have")]
+    PlainFileDiffersFromStream,
 }

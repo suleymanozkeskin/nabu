@@ -8,6 +8,10 @@ use crate::{
     table_exists, CanonicalType, Error, EventEnvelope, PurgeAction, PurgeAllArtifact,
     PurgeAllOptions, PurgeAllReport, PurgeReport, PurgeTier, Result, Tool,
 };
+use crate::{
+    list_raw_streams, lock_raw_file, raw_stream_exists, remove_raw_stream_files, unseal_raw_stream,
+    RawStreamReader,
+};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, params_from_iter, Transaction};
 use std::collections::HashSet;
@@ -42,16 +46,14 @@ pub fn purge_session(home: &Path, tool: Tool, session_id: &str) -> Result<PurgeR
         ],
     )?;
 
-    let raw_files_removed = if raw_file.exists() {
+    let raw_files_removed = if raw_stream_exists(&raw_file)? {
         // Collect the spilled-blob hashes referenced by this session's lines
         // before the raw file is gone, so orphaned blobs can be reclaimed.
         let mut blob_candidates = HashSet::new();
         collect_blob_hashes_into(&raw_file, &mut blob_candidates)?;
 
-        fs::remove_file(&raw_file).map_err(|source| Error::Io {
-            path: raw_file.clone(),
-            source,
-        })?;
+        // Plain file, manifest, and every sealed generation file.
+        remove_raw_stream_files(&raw_file)?;
         remove_dedupe_sidecar_for_raw_file(&raw_file)?;
 
         // The raw file is gone, so surviving-reference scanning is now accurate.
@@ -85,18 +87,10 @@ pub fn purge_before(home: &Path, before: &str) -> Result<PurgeReport> {
         if !raw_dir.exists() {
             continue;
         }
-        for entry in fs::read_dir(&raw_dir).map_err(|source| Error::Io {
-            path: raw_dir.clone(),
-            source,
-        })? {
-            let entry = entry.map_err(|source| Error::Io {
-                path: raw_dir.clone(),
-                source,
-            })?;
-            let path = entry.path();
-            if path.extension().and_then(|value| value.to_str()) != Some("jsonl") {
-                continue;
-            }
+        for path in list_raw_streams(&raw_dir)? {
+            // The lock every appender takes: no capture write lands between
+            // reading the stream and renaming the rewritten file over it.
+            let _raw_lock = lock_raw_file(&path)?;
             if rewrite_raw_file_after(&path, &before, &mut blob_candidates)? {
                 raw_files_removed += 1;
             }
@@ -309,6 +303,9 @@ fn rewrite_raw_file_after(
     before: &str,
     dropped_blob_hashes: &mut HashSet<String>,
 ) -> Result<bool> {
+    // A sealed stream is written back to its plain file first; the rewrite
+    // then works on that file as before. A later reclaim --seal-raw seals it.
+    unseal_raw_stream(path)?;
     let input = File::open(path).map_err(|source| Error::Io {
         path: path.to_path_buf(),
         source,
@@ -399,15 +396,12 @@ fn blob_hash_in_line(line: &str) -> Option<String> {
 /// Accumulate every spilled-blob hash referenced by a raw JSONL file. A missing
 /// file is treated as empty (it may already have been purged).
 fn collect_blob_hashes_into(path: &Path, out: &mut HashSet<String>) -> Result<()> {
-    let file = match File::open(path) {
+    let file = match RawStreamReader::open(path) {
         Ok(file) => file,
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(source) => {
-            return Err(Error::Io {
-                path: path.to_path_buf(),
-                source,
-            })
+        Err(Error::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(())
         }
+        Err(error) => return Err(error),
     };
     let reader = BufReader::new(file);
     for line in reader.lines() {
@@ -436,18 +430,7 @@ fn referenced_blob_hashes(home: &Path) -> Result<HashSet<String>> {
         if !raw_dir.exists() {
             continue;
         }
-        for entry in fs::read_dir(&raw_dir).map_err(|source| Error::Io {
-            path: raw_dir.clone(),
-            source,
-        })? {
-            let entry = entry.map_err(|source| Error::Io {
-                path: raw_dir.clone(),
-                source,
-            })?;
-            let path = entry.path();
-            if path.extension().and_then(|value| value.to_str()) != Some("jsonl") {
-                continue;
-            }
+        for path in list_raw_streams(&raw_dir)? {
             collect_blob_hashes_into(&path, &mut refs)?;
         }
     }

@@ -13,8 +13,8 @@ use crate::{DoctorTool, OutputFormat};
 use nabu_adapters::{claude_status, codex_status, opencode_status, pi_status, ConfigChangeReport};
 use nabu_core::{
     capture_freshness, doctor_with_options, index_freshness, latest_event, CaptureFreshness,
-    Corroboration, Error, IndexFreshness, PurgeAction, PurgeAllReport, PurgeTier, ReclaimReport,
-    SearchPage, SessionPage, SummaryKind, Tool, VectorStagingOutcome,
+    Corroboration, Error, IndexFreshness, PurgeAction, PurgeAllReport, PurgeTier, RawSealOutcome,
+    ReclaimReport, SearchPage, SessionPage, SummaryKind, Tool, VectorStagingOutcome,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -126,7 +126,7 @@ fn cli_error_code(error: &Error) -> &'static str {
         }
         Error::HomeUnavailable | Error::Io { .. } => "STORAGE_UNAVAILABLE",
         Error::Sqlite { .. } | Error::IndexBusy { .. } => "INDEX_UNAVAILABLE",
-        Error::InsufficientDiskSpace { .. } => "STORAGE_UNAVAILABLE",
+        Error::InsufficientDiskSpace { .. } | Error::RawStream { .. } => "STORAGE_UNAVAILABLE",
         Error::TimeFormat(_) => "INTERNAL_ERROR",
     }
 }
@@ -220,6 +220,18 @@ pub(crate) fn print_reclaim_report(report: &ReclaimReport) {
         "  batch events:      {} rendered again; {} calls kept, {} covered by their own tool result",
         batch.events_rerendered, batch.calls_kept, batch.calls_covered_by_twin,
     );
+    match report.raw_seal {
+        RawSealOutcome::NotRequested => {
+            println!("  raw streams:       not sealed (run with --seal-raw)")
+        }
+        RawSealOutcome::Sealed(seal) => println!(
+            "  raw streams:       {} sealed, {} unchanged; {} -> {}",
+            seal.streams_sealed,
+            seal.streams_unchanged,
+            ByteSize(seal.raw_bytes_before),
+            ByteSize(seal.raw_bytes_after)
+        ),
+    }
     println!(
         "  dedupe spool:      {} -> {}",
         ByteSize(dedupe.spool_bytes_before),

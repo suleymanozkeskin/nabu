@@ -19,6 +19,7 @@ semantic = ["dep:fastembed", "dep:hf-hub", "dep:libc", "dep:sqlite-vec"]
 [dependencies]
 fastembed = { workspace = true, optional = true }
 fs2.workspace = true
+zstd.workspace = true
 hf-hub = { workspace = true, optional = true }
 hex.workspace = true
 libc = { workspace = true, optional = true }
