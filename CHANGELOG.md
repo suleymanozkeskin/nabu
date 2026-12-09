@@ -5,6 +5,8 @@ in `docs/release-notes.md`.
 
 ## Unreleased
 
+## 0.1.18
+
 - `nabu reclaim` checks the free space for `VACUUM` last, against the live
   database size after sealing, sidecar compaction, the batch re-render, and
   FTS `optimize` shrank it. With too little space, `VACUUM` is skipped and the
