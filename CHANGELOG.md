@@ -23,6 +23,11 @@ in `docs/release-notes.md`.
   to 15,913 page reads, 11.16 to 0.85 billion instructions; 24.7 s with a cold
   page cache before, 1.07 s to 0.11 s with a warm one.
 
+- On aarch64 targets other than MSVC, SHA-256 runs on the ARMv8 SHA-2
+  instructions (`sha2` feature `asm`, which builds `sha2-asm`). Sealing hashes
+  every frame twice, and capture hashes every raw line: sealing a 557 MB
+  stream took 4.4 s and takes 1.7 s on an Apple silicon Mac.
+
 ## 0.1.18
 
 - `nabu reclaim` checks the free space for `VACUUM` last, against the live
