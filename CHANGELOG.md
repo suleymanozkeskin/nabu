@@ -13,6 +13,16 @@ in `docs/release-notes.md`.
   reads and 0.002 s. An index pass with no new event: 3.56 to 0.52 billion
   instructions, 0.27 s to 0.04-0.07 s.
 
+- Lexical search ranks the matches inside the FTS index first and reads
+  `events` rows only for the best window of them. The FTS table is
+  contentless, so the filters and the tie-break (newest capture, then raw
+  line) read the `events` row of every match before `LIMIT`. The window
+  doubles until its kept rows are the exact first rows of the full ranking,
+  or until it holds every match; results equal those of the single query.
+  The one-word query `postgres` matched 137,203 of 3,963,335 events: 134,944
+  to 15,913 page reads, 11.16 to 0.85 billion instructions; 24.7 s with a cold
+  page cache before, 1.07 s to 0.11 s with a warm one.
+
 ## 0.1.18
 
 - `nabu reclaim` checks the free space for `VACUUM` last, against the live
