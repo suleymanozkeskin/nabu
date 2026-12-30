@@ -5,6 +5,14 @@ in `docs/release-notes.md`.
 
 ## Unreleased
 
+- Opening the index reads the lowest and the highest event id from the two
+  ends of the primary key (one subquery each). `SELECT MIN(id), MAX(id)`
+  scanned the whole `dedupe_key` index on every open: every index pass,
+  search, `doctor`, and `reclaim`. On 3,963,335 events: 90,765 page reads,
+  0.41 s with a warm page cache and 4.50 s with a partly cold one; now 13 page
+  reads and 0.002 s. An index pass with no new event: 3.56 to 0.52 billion
+  instructions, 0.27 s to 0.04-0.07 s.
+
 ## 0.1.18
 
 - `nabu reclaim` checks the free space for `VACUUM` last, against the live
