@@ -1408,10 +1408,18 @@ fn ensure_events_fts_schema(conn: &mut Connection, path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The lowest and the highest `events.id`, both NULL on an empty table.
+///
+/// One subquery per bound: SQLite reads a lone `MIN` or `MAX` from one end of
+/// the primary key, but `SELECT MIN(id), MAX(id)` scans a whole index. Every
+/// `open_index` runs this query.
+const EVENT_ID_BOUNDS_SQL: &str =
+    "SELECT (SELECT MIN(id) FROM events), (SELECT MAX(id) FROM events)";
+
 fn events_fts_missing_boundary_rows(conn: &Connection, path: &Path) -> Result<bool> {
     // Legacy crash-window recovery heuristic, not a full FTS integrity scan.
     let (min_id, max_id): (Option<i64>, Option<i64>) = conn
-        .query_row("SELECT MIN(id), MAX(id) FROM events", [], |row| {
+        .query_row(EVENT_ID_BOUNDS_SQL, [], |row| {
             Ok((row.get(0)?, row.get(1)?))
         })
         .map_err(|source| Error::Sqlite {
@@ -2344,6 +2352,35 @@ CREATE TABLE metadata (
             rusqlite::params![id, format!("sha256:event-{id}"), canonical_type],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn event_id_bounds_read_only_the_two_ends_of_the_primary_key() {
+        let temp = tempdir().unwrap();
+        let db_path = temp.path().join("harness.db");
+        initialize_database(&db_path).unwrap();
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO sessions(tool, session_id, filename_session_id, started_at, updated_at, raw_file)
+             VALUES ('codex', 'session-1', 'session-1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'raw/codex/codex_session-1.jsonl')",
+            [],
+        )
+        .unwrap();
+        for id in 1..=200 {
+            insert_codex_event(&conn, id, "tool.result");
+        }
+
+        let mut statement = conn.prepare(EVENT_ID_BOUNDS_SQL).unwrap();
+        let bounds: (Option<i64>, Option<i64>) = statement
+            .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap();
+
+        assert_eq!(bounds, (Some(1), Some(200)));
+        // Every open runs this query: a scan would read every event row.
+        assert_eq!(
+            statement.get_status(rusqlite::StatementStatus::FullscanStep),
+            0
+        );
     }
 
     fn count_where(conn: &rusqlite::Connection, table: &str, condition: &str) -> i64 {

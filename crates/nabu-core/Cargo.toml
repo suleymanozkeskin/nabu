@@ -33,6 +33,12 @@ sqlite-vec = { workspace = true, optional = true }
 thiserror.workspace = true
 time.workspace = true
 
+# sha2 0.10 uses the ARMv8 SHA-2 instructions on aarch64 only with its `asm`
+# feature; without it, SHA-256 (raw sealing, dedupe keys) runs in software.
+# The feature builds `sha2-asm` with `cc`, which MSVC targets cannot assemble.
+[target.'cfg(all(target_arch = "aarch64", not(target_env = "msvc")))'.dependencies]
+sha2 = { workspace = true, features = ["asm"] }
+
 [dev-dependencies]
 proptest.workspace = true
 tempfile.workspace = true

@@ -5,6 +5,37 @@ in `docs/release-notes.md`.
 
 ## Unreleased
 
+- Opening the index reads the lowest and the highest event id from the two
+  ends of the primary key (one subquery each). `SELECT MIN(id), MAX(id)`
+  scanned the whole `dedupe_key` index on every open: every index pass,
+  search, `doctor`, and `reclaim`. On 3,963,335 events: 90,765 page reads,
+  0.41 s with a warm page cache and 4.50 s with a partly cold one; now 13 page
+  reads and 0.002 s. An index pass with no new event: 3.56 to 0.52 billion
+  instructions, 0.27 s to 0.04-0.07 s.
+
+- Lexical search ranks the matches inside the FTS index first and reads
+  `events` rows only for the best window of them. The FTS table is
+  contentless, so the filters and the tie-break (newest capture, then raw
+  line) read the `events` row of every match before `LIMIT`. The window
+  doubles until its kept rows are the exact first rows of the full ranking,
+  or until it holds every match; results equal those of the single query.
+  The one-word query `postgres` matched 137,203 of 3,963,335 events: 134,944
+  to 15,913 page reads, 11.16 to 0.85 billion instructions; 24.7 s with a cold
+  page cache before, 1.07 s to 0.11 s with a warm one.
+
+- On aarch64 targets other than MSVC, SHA-256 runs on the ARMv8 SHA-2
+  instructions (`sha2` feature `asm`, which builds `sha2-asm`). Sealing hashes
+  every frame twice, and capture hashes every raw line: sealing a 557 MB
+  stream took 4.4 s and takes 1.7 s on an Apple silicon Mac.
+
+- `nabu reclaim` runs the FTS `optimize` command only together with `VACUUM`,
+  under its space rule (free space of twice the live database size), and
+  checks that rule before both. `optimize` merges every FTS segment into one,
+  so after any index pass it rewrites the whole FTS index through the
+  write-ahead log: on a 164 MiB FTS index, 1.8 s and 167 MiB of WAL after one
+  100-row pass. It ran on every reclaim before, also when `VACUUM` was skipped
+  for space.
+
 ## 0.1.18
 
 - `nabu reclaim` checks the free space for `VACUUM` last, against the live

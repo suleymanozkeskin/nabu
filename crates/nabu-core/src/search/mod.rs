@@ -275,6 +275,75 @@ pub(crate) fn normalize_ref_filter(raw: &str) -> RefFilterMatch {
     }
 }
 
+/// bm25 of an `events_fts` match, lowest best. Column weights in schema order:
+/// user text 8, assistant text 6, tool intent 4, tool output 1, metadata 0.5.
+const EVENTS_FTS_BM25: &str = "bm25(events_fts, 8.0, 6.0, 4.0, 1.0, 0.5)";
+
+/// Rows of the first FTS window per needed row. Engine tuning: a larger factor
+/// reads more `events` rows when no filter drops a match; a smaller one widens
+/// the window more often when filters (at least the default `assistant.delta`
+/// exclusion) drop some. Results do not depend on it, because the window
+/// widens until its kept rows are exact (see `window_outcome`).
+const FIRST_WINDOW_ROWS_PER_NEEDED_ROW: usize = 2;
+
+/// The best matches of an FTS query, best first, read from the FTS index
+/// alone (no `events` row).
+struct FtsWindow {
+    candidates: Vec<FtsCandidate>,
+    coverage: FtsCoverage,
+}
+
+/// One FTS match of a window.
+#[derive(Debug, Clone, Copy)]
+struct FtsCandidate {
+    event_id: i64,
+    bm25: f64,
+    /// Rank of this match's bm25 among the distinct bm25 values of the window,
+    /// from 0: matches with equal bm25 share a tie group.
+    tie_group: usize,
+}
+
+/// Whether matches exist outside a window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FtsCoverage {
+    /// The window holds every match of the query.
+    AllMatches,
+    /// The window is full. A match outside it has a bm25 at or after the
+    /// window's last tie group.
+    Truncated { last_tie_group: usize },
+}
+
+/// What the kept rows of a window establish.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowOutcome {
+    /// The kept rows are the exact first rows of the full ranking.
+    Exact,
+    /// A match outside the window can still rank among the needed rows.
+    Widen,
+}
+
+/// A window match that passed the search filters.
+struct KeptRow {
+    tie_group: usize,
+    result: RankedSearchResult,
+}
+
+/// The SQL conditions of the search filters over `events e`, each starting
+/// with ` AND `, and their parameters in order.
+struct LexicalFilter {
+    conditions: String,
+    params: Vec<SqlValue>,
+}
+
+/// The first `fetch_limit` lexical matches in rank order (bm25, then newest
+/// capture, then raw line), and whether more matches exist.
+///
+/// The FTS table is contentless, so it cannot filter or break ties on
+/// `events` columns. Matches are ranked inside the FTS index first, and
+/// `events` rows are read only for the best window of them. The window doubles
+/// until its kept rows are exact or it holds every match: at most
+/// log2(matches / first window) + 1 passes. Each pass reads its whole window
+/// again, so all passes together read at most twice the last window's rows.
 fn lexical_search_ranked_results(
     home: &Path,
     options: &SearchOptions,
@@ -285,35 +354,246 @@ fn lexical_search_ranked_results(
 ) -> Result<(Vec<RankedSearchResult>, bool)> {
     let db_path = home.join("index").join("harness.db");
     let conn = open_index(&db_path)?;
-    let mut sql = String::from(
-        "SELECT
-           e.id,
-           e.tool,
-           e.session_id,
-           e.canonical_type,
-           e.captured_at,
-           -bm25(events_fts, 8.0, 6.0, 4.0, 1.0, 0.5) AS score,
-           NULL AS snippet,
-           e.searchable_text,
-           e.raw_file,
-           e.raw_line,
-           e.raw_offset,
-           e.compaction_state,
-           e.cwd,
-           e.project_root,
-           e.tool_invocation_id
-         FROM events_fts
-         JOIN events e ON e.id = events_fts.rowid
-         WHERE events_fts MATCH ?",
-    );
-    let mut params = vec![SqlValue::Text(fts_query.to_string())];
+    let filter = lexical_filter(&conn, &db_path, options)?;
+    let needed_rows = fetch_limit.saturating_add(1);
+    let mut window_rows = needed_rows.saturating_mul(FIRST_WINDOW_ROWS_PER_NEEDED_ROW);
+    loop {
+        let window = fts_window(&conn, &db_path, fts_query, window_rows)?;
+        let kept = kept_window_rows(
+            &conn,
+            &db_path,
+            &window,
+            &filter,
+            needed_rows,
+            query_terms,
+            max_snippet_chars,
+        )?;
+        let needed_row_group = kept.get(needed_rows - 1).map(|row| row.tie_group);
+        match window_outcome(window.coverage, needed_row_group) {
+            WindowOutcome::Exact => {
+                let mut results: Vec<RankedSearchResult> =
+                    kept.into_iter().map(|row| row.result).collect();
+                let has_more_raw_rows = results.len() > fetch_limit;
+                results.truncate(fetch_limit);
+                return Ok((results, has_more_raw_rows));
+            }
+            WindowOutcome::Widen => window_rows = window_rows.saturating_mul(2),
+        }
+    }
+}
 
+/// Exact when the window holds every match, or when the last needed kept row
+/// ranks in a tie group before the window's last one: every match outside the
+/// window ranks at or after that last group, so none can precede the row.
+/// `needed_row_group` is the tie group of the last needed kept row, or `None`
+/// when fewer rows were kept than are needed.
+fn window_outcome(coverage: FtsCoverage, needed_row_group: Option<usize>) -> WindowOutcome {
+    match (coverage, needed_row_group) {
+        (FtsCoverage::AllMatches, _) => WindowOutcome::Exact,
+        (FtsCoverage::Truncated { last_tie_group }, Some(group)) if group < last_tie_group => {
+            WindowOutcome::Exact
+        }
+        (FtsCoverage::Truncated { .. }, _) => WindowOutcome::Widen,
+    }
+}
+
+/// The best `window_rows` matches of `fts_query` by bm25, read from the FTS
+/// index alone. Does not read `events`.
+fn fts_window(
+    conn: &Connection,
+    db_path: &Path,
+    fts_query: &str,
+    window_rows: usize,
+) -> Result<FtsWindow> {
+    let sql = format!(
+        "SELECT rowid, {EVENTS_FTS_BM25} AS rank_bm25
+         FROM events_fts
+         WHERE events_fts MATCH ?1
+         ORDER BY rank_bm25
+         LIMIT ?2"
+    );
+    let limit = i64::try_from(window_rows).unwrap_or(i64::MAX);
+    let mut statement = conn.prepare(&sql).map_err(|source| Error::Sqlite {
+        path: db_path.to_path_buf(),
+        source,
+    })?;
+    let rows = statement
+        .query_map(rusqlite::params![fts_query, limit], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?))
+        })
+        .map_err(|source| Error::Sqlite {
+            path: db_path.to_path_buf(),
+            source,
+        })?;
+    let mut candidates: Vec<FtsCandidate> = Vec::new();
+    for row in rows {
+        let (event_id, bm25) = row.map_err(|source| Error::Sqlite {
+            path: db_path.to_path_buf(),
+            source,
+        })?;
+        let tie_group = match candidates.last() {
+            Some(previous) if previous.bm25 == bm25 => previous.tie_group,
+            Some(previous) => previous.tie_group + 1,
+            None => 0,
+        };
+        candidates.push(FtsCandidate {
+            event_id,
+            bm25,
+            tie_group,
+        });
+    }
+    let coverage = match candidates.last() {
+        Some(last) if candidates.len() >= window_rows => FtsCoverage::Truncated {
+            last_tie_group: last.tie_group,
+        },
+        _ => FtsCoverage::AllMatches,
+    };
+    Ok(FtsWindow {
+        candidates,
+        coverage,
+    })
+}
+
+/// The window's matches that pass `filter`, at most `needed_rows`, in rank
+/// order: tie group, then newest capture, then raw line. Reads one `events`
+/// row per window match by primary key.
+fn kept_window_rows(
+    conn: &Connection,
+    db_path: &Path,
+    window: &FtsWindow,
+    filter: &LexicalFilter,
+    needed_rows: usize,
+    query_terms: &[String],
+    max_snippet_chars: usize,
+) -> Result<Vec<KeptRow>> {
+    let sql = format!(
+        "SELECT e.id, e.tool, e.session_id, e.canonical_type, e.captured_at,
+           candidate.value ->> 2 AS window_position,
+           NULL AS snippet, e.searchable_text, e.raw_file, e.raw_line, e.raw_offset,
+           e.compaction_state, e.cwd, e.project_root, e.tool_invocation_id
+         FROM json_each(?) AS candidate, events e
+         WHERE e.id = candidate.value ->> 0{}
+         ORDER BY candidate.value ->> 1, e.captured_at DESC, e.raw_line ASC
+         LIMIT ?",
+        filter.conditions
+    );
+    let mut params = Vec::with_capacity(filter.params.len() + 2);
+    params.push(SqlValue::Text(window_candidates_json(window)));
+    params.extend(filter.params.iter().cloned());
+    params.push(SqlValue::Integer(
+        i64::try_from(needed_rows).unwrap_or(i64::MAX),
+    ));
+    let mut statement = conn.prepare(&sql).map_err(|source| Error::Sqlite {
+        path: db_path.to_path_buf(),
+        source,
+    })?;
+    let rows = statement
+        .query_map(params_from_iter(params), |row| {
+            let position = usize::try_from(row.get::<_, i64>(5)?)
+                .expect("window positions are the indexes of the window's candidates");
+            let candidate = window.candidates[position];
+            Ok(KeptRow {
+                tie_group: candidate.tie_group,
+                result: ranked_result_from_row(
+                    row,
+                    -candidate.bm25,
+                    query_terms,
+                    max_snippet_chars,
+                )?,
+            })
+        })
+        .map_err(|source| Error::Sqlite {
+            path: db_path.to_path_buf(),
+            source,
+        })?;
+    let mut kept = Vec::new();
+    for row in rows {
+        kept.push(row.map_err(|source| Error::Sqlite {
+            path: db_path.to_path_buf(),
+            source,
+        })?);
+    }
+    Ok(kept)
+}
+
+/// The window as a JSON array of `[event id, tie group, window position]`.
+fn window_candidates_json(window: &FtsWindow) -> String {
+    use std::fmt::Write as _;
+    let mut json = String::from("[");
+    for (position, candidate) in window.candidates.iter().enumerate() {
+        if position > 0 {
+            json.push(',');
+        }
+        write!(
+            json,
+            "[{},{},{}]",
+            candidate.event_id, candidate.tie_group, position
+        )
+        .expect("writing to a String does not fail");
+    }
+    json.push(']');
+    json
+}
+
+/// One search result from a row of `kept_window_rows`, with `score`.
+fn ranked_result_from_row(
+    row: &rusqlite::Row<'_>,
+    score: f64,
+    query_terms: &[String],
+    max_snippet_chars: usize,
+) -> rusqlite::Result<RankedSearchResult> {
+    let tool_text: String = row.get(1)?;
+    let searchable_text = row.get::<_, String>(7).unwrap_or_default();
+    let canonical_type: String = row.get(3)?;
+    let summary_kind = crate::summary_kind_for_canonical_str(&canonical_type);
+    let raw_file: String = row.get(8)?;
+    let raw_line: i64 = row.get(9)?;
+    Ok(RankedSearchResult {
+        event_id: row.get(0)?,
+        tool_invocation_id: row.get(14)?,
+        result: SearchResult {
+            tool: Tool::from_str(&tool_text).map_err(|_| rusqlite::Error::InvalidQuery)?,
+            session_id: row.get(2)?,
+            canonical_type,
+            summary_kind,
+            timestamp: row.get(4)?,
+            score,
+            snippet: match_centered_snippet(
+                row.get::<_, Option<String>>(6)?,
+                searchable_text.clone(),
+                query_terms,
+                max_snippet_chars,
+            ),
+            native_command: native_jsonl_line_command(&raw_file, raw_line),
+            raw_file,
+            raw_line,
+            raw_offset: row.get(10)?,
+            compaction_state: row.get(11)?,
+            payload: Value::Null,
+            also_at: Vec::new(),
+            corroboration: None,
+            retrieval_key: retrieval_key_for_text(&searchable_text),
+            corroboration_text: searchable_text,
+            cwd: row.get(12)?,
+            project_root: row.get(13)?,
+        },
+    })
+}
+
+/// The conditions of the search filters in `options`, over `events e`.
+fn lexical_filter(
+    conn: &Connection,
+    db_path: &Path,
+    options: &SearchOptions,
+) -> Result<LexicalFilter> {
+    let mut sql = String::new();
+    let mut params = Vec::new();
     if let Some(tool) = options.tool {
         sql.push_str(" AND e.tool = ?");
         params.push(SqlValue::Text(tool.as_str().to_string()));
     }
     if let Some(session_id) = options.session_id.as_deref() {
-        let resolved = resolve_session_filter_ids(&conn, &db_path, options.tool, session_id)?;
+        let resolved = resolve_session_filter_ids(conn, db_path, options.tool, session_id)?;
         let placeholders = vec!["?"; resolved.len()].join(", ");
         sql.push_str(&format!(" AND e.session_id IN ({placeholders})"));
         for id in resolved {
@@ -373,72 +653,10 @@ fn lexical_search_ranked_results(
         params.push(SqlValue::Text(ref_match.kind.to_string()));
         params.push(SqlValue::Text(ref_match.value_pattern));
     }
-    sql.push_str(
-        " ORDER BY bm25(events_fts, 8.0, 6.0, 4.0, 1.0, 0.5), e.captured_at DESC, e.raw_line ASC
-          LIMIT ?",
-    );
-    params.push(SqlValue::Integer(fetch_limit.saturating_add(1) as i64));
-
-    let mut statement = conn.prepare(&sql).map_err(|source| Error::Sqlite {
-        path: db_path.clone(),
-        source,
-    })?;
-    let rows = statement
-        .query_map(params_from_iter(params), |row| {
-            let tool_text: String = row.get(1)?;
-            let searchable_text = row.get::<_, String>(7).unwrap_or_default();
-            let canonical_type: String = row.get(3)?;
-            let summary_kind = crate::summary_kind_for_canonical_str(&canonical_type);
-            let raw_file: String = row.get(8)?;
-            let raw_line: i64 = row.get(9)?;
-            Ok(RankedSearchResult {
-                event_id: row.get(0)?,
-                tool_invocation_id: row.get(14)?,
-                result: SearchResult {
-                    tool: Tool::from_str(&tool_text).map_err(|_| rusqlite::Error::InvalidQuery)?,
-                    session_id: row.get(2)?,
-                    canonical_type,
-                    summary_kind,
-                    timestamp: row.get(4)?,
-                    score: row.get(5)?,
-                    snippet: match_centered_snippet(
-                        row.get::<_, Option<String>>(6)?,
-                        searchable_text.clone(),
-                        query_terms,
-                        max_snippet_chars,
-                    ),
-                    native_command: native_jsonl_line_command(&raw_file, raw_line),
-                    raw_file,
-                    raw_line,
-                    raw_offset: row.get(10)?,
-                    compaction_state: row.get(11)?,
-                    payload: Value::Null,
-                    also_at: Vec::new(),
-                    corroboration: None,
-                    retrieval_key: retrieval_key_for_text(&searchable_text),
-                    corroboration_text: searchable_text,
-                    cwd: row.get(12)?,
-                    project_root: row.get(13)?,
-                },
-            })
-        })
-        .map_err(|source| Error::Sqlite {
-            path: db_path.clone(),
-            source,
-        })?;
-
-    let mut results = Vec::new();
-    for row in rows {
-        results.push(row.map_err(|source| Error::Sqlite {
-            path: db_path.clone(),
-            source,
-        })?);
-    }
-    let has_more_raw_rows = results.len() > fetch_limit;
-    if has_more_raw_rows {
-        results.truncate(fetch_limit);
-    }
-    Ok((results, has_more_raw_rows))
+    Ok(LexicalFilter {
+        conditions: sql,
+        params,
+    })
 }
 
 fn search_history_hybrid_page(
@@ -725,7 +943,7 @@ fn searchable_terms(query: &str) -> Result<Vec<String>> {
 // longer, more-specific query required every term to occur in one event, so
 // adding terms could only ever shrink the match set to zero. With OR the FTS
 // match set is the union of per-term hits and bm25 (weighted by term rarity
-// and the column weights in lexical_search_ranked_results) floats events that
+// and the column weights in EVENTS_FTS_BM25) floats events that
 // satisfy more of the query to the top — specificity now improves ranking
 // instead of erasing recall.
 fn quoted_fts_terms(terms: &[String]) -> String {
@@ -1124,5 +1342,155 @@ mod page_assembly_tests {
         )
         .unwrap();
         assert_eq!(complete.total_estimated, Some(2));
+    }
+}
+
+#[cfg(test)]
+mod lexical_window_tests {
+    //! The windowed lexical search must return exactly what one query over
+    //! every match returns. The oracle below is that query: it joins every
+    //! FTS match to its `events` row before `LIMIT`.
+    use super::*;
+    use crate::{index_once, ingest_hook_event, init_home};
+    use serde_json::json;
+    use tempfile::tempdir;
+
+    #[test]
+    fn window_holding_every_match_is_exact() {
+        assert_eq!(
+            window_outcome(FtsCoverage::AllMatches, None),
+            WindowOutcome::Exact
+        );
+    }
+
+    #[test]
+    fn needed_row_before_the_last_tie_group_is_exact() {
+        let coverage = FtsCoverage::Truncated { last_tie_group: 2 };
+        assert_eq!(window_outcome(coverage, Some(1)), WindowOutcome::Exact);
+    }
+
+    #[test]
+    fn needed_row_in_the_last_tie_group_widens() {
+        let coverage = FtsCoverage::Truncated { last_tie_group: 2 };
+        assert_eq!(window_outcome(coverage, Some(2)), WindowOutcome::Widen);
+    }
+
+    #[test]
+    fn too_few_kept_rows_in_a_full_window_widens() {
+        let coverage = FtsCoverage::Truncated { last_tie_group: 0 };
+        assert_eq!(window_outcome(coverage, None), WindowOutcome::Widen);
+    }
+
+    /// 10 strong matches (3 x "marker"), 20 medium (2 x), both in one session,
+    /// and 3 weak (1 x) in another. Every prompt has four tokens, so matches of
+    /// one strength tie on bm25.
+    fn windowed_search_home() -> (tempfile::TempDir, PathBuf) {
+        let temp = tempdir().unwrap();
+        let home = temp.path().join("home");
+        init_home(&home).unwrap();
+        let prompts = (0..10)
+            .map(|i| ("window-common", format!("marker marker marker s{i:02}")))
+            .chain((0..20).map(|i| ("window-common", format!("marker marker m{i:02} pad"))))
+            .chain((0..3).map(|i| ("window-rarest", format!("marker w{i:02} pad pad"))));
+        for (number, (session_id, prompt)) in prompts.enumerate() {
+            ingest_hook_event(
+                &home,
+                Tool::Claude,
+                json!({
+                    "session_id": session_id,
+                    "hook_event_name": "UserPromptSubmit",
+                    "message_id": format!("window-message-{number:02}"),
+                    "prompt": prompt
+                }),
+            )
+            .unwrap();
+        }
+        index_once(&home).unwrap();
+        (temp, home)
+    }
+
+    fn oracle(home: &Path, options: &SearchOptions, fetch_limit: usize) -> (Vec<i64>, bool) {
+        let db_path = home.join("index").join("harness.db");
+        let conn = open_index(&db_path).unwrap();
+        let filter = lexical_filter(&conn, &db_path, options).unwrap();
+        let sql = format!(
+            "SELECT e.id FROM events_fts JOIN events e ON e.id = events_fts.rowid
+             WHERE events_fts MATCH ?{}
+             ORDER BY {EVENTS_FTS_BM25}, e.captured_at DESC, e.raw_line ASC",
+            filter.conditions
+        );
+        let mut params = vec![SqlValue::Text("\"marker\"".to_string())];
+        params.extend(filter.params);
+        let mut statement = conn.prepare(&sql).unwrap();
+        let all: Vec<i64> = statement
+            .query_map(params_from_iter(params), |row| row.get(0))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect();
+        let has_more = all.len() > fetch_limit;
+        (all.into_iter().take(fetch_limit).collect(), has_more)
+    }
+
+    fn windowed(home: &Path, options: &SearchOptions, fetch_limit: usize) -> (Vec<i64>, bool) {
+        let terms = vec!["marker".to_string()];
+        let (results, has_more) = lexical_search_ranked_results(
+            home,
+            options,
+            &terms,
+            &quoted_fts_terms(&terms),
+            fetch_limit,
+            MAX_SEARCH_SNIPPET_CHARS,
+        )
+        .unwrap();
+        (results.iter().map(|row| row.event_id).collect(), has_more)
+    }
+
+    #[test]
+    fn fixture_ties_each_strength_in_one_group() {
+        let (_temp, home) = windowed_search_home();
+        let db_path = home.join("index").join("harness.db");
+        let conn = open_index(&db_path).unwrap();
+        let window = fts_window(&conn, &db_path, "\"marker\"", 8).unwrap();
+        assert_eq!(
+            window.coverage,
+            FtsCoverage::Truncated { last_tie_group: 0 }
+        );
+        let window = fts_window(&conn, &db_path, "\"marker\"", 16).unwrap();
+        assert_eq!(
+            window.coverage,
+            FtsCoverage::Truncated { last_tie_group: 1 }
+        );
+        let window = fts_window(&conn, &db_path, "\"marker\"", 64).unwrap();
+        assert_eq!(window.coverage, FtsCoverage::AllMatches);
+        let last = window.candidates.last().unwrap();
+        assert_eq!((window.candidates.len(), last.tie_group), (33, 2));
+    }
+
+    #[test]
+    fn windowed_search_equals_the_query_over_every_match() {
+        let (_temp, home) = windowed_search_home();
+        let rarest = SearchOptions {
+            session_id: Some("window-rarest".to_string()),
+            ..SearchOptions::default()
+        };
+        // fetch 3: the first window (8) holds only tied strong matches and
+        // widens once. fetch 11: the needed row ties with the window's last
+        // group and widens to every match. The rarest session: every window
+        // until the last keeps no row. fetch 100: the first window holds
+        // every match.
+        let cases = [
+            (SearchOptions::default(), 3),
+            (SearchOptions::default(), 11),
+            (rarest, 2),
+            (SearchOptions::default(), 100),
+        ];
+        for (options, fetch_limit) in cases {
+            assert_eq!(
+                windowed(&home, &options, fetch_limit),
+                oracle(&home, &options, fetch_limit),
+                "session filter {:?}, fetch limit {fetch_limit}",
+                options.session_id
+            );
+        }
     }
 }

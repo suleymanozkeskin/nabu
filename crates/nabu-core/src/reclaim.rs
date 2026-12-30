@@ -56,13 +56,15 @@ pub struct ReclaimReport {
     pub vacuum: VacuumOutcome,
 }
 
-/// Whether reclaim ran `VACUUM`.
+/// Whether reclaim rewrote the index: FTS `optimize`, then `VACUUM`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum VacuumOutcome {
+    /// FTS `optimize` and `VACUUM` ran.
     Vacuumed,
     /// The volume had less free space than `VACUUM` can need (twice the live
-    /// database); every other step ran.
+    /// database); neither FTS `optimize` nor `VACUUM` ran, every other step
+    /// did.
     SkippedForSpace {
         required_bytes: u64,
         available_bytes: u64,
@@ -118,9 +120,10 @@ struct DatabaseExtent {
 ///   deletes version 1 `.keys`/`.offsets` files and orphaned sidecars.
 /// - Without the `semantic` feature, deletes all rows of `vector_units` and
 ///   `vector_unit_texts`.
-/// - Runs the FTS `optimize` command, then `VACUUM` when the volume has free
-///   space of twice the live database size at that point, else reports
-///   [`VacuumOutcome::SkippedForSpace`]; then a truncating checkpoint.
+/// - When the volume has free space of twice the live database size at that
+///   point: runs the FTS `optimize` command, then `VACUUM`. Else runs neither
+///   and reports [`VacuumOutcome::SkippedForSpace`]. Then a truncating
+///   checkpoint.
 ///
 /// Raw files change only with [`RawSealing::Seal`]: every stream's complete
 /// frames are compressed under its raw file lock, first of all steps. Each
@@ -162,27 +165,20 @@ pub fn reclaim_index_with(home: &Path, sealing: RawSealing) -> Result<ReclaimRep
     point_temp_files_at(&conn, &db_path, &index_dir)?;
 
     let vector_staging = clear_vector_staging(&conn, &db_path)?;
-    sql(
-        &conn,
-        &db_path,
-        "INSERT INTO events_fts(events_fts) VALUES('optimize')",
-    )?;
-    // The VACUUM rule is checked last, against the live size after every step
-    // above shrank it. Without the space, VACUUM is skipped and reported: the
-    // freed pages stay in the file for later writes, and a later reclaim can
-    // run VACUUM.
+    // The space rule is checked last, against the live size after every step
+    // above shrank it. Without the space, neither rewrite runs and the skip is
+    // reported: the freed pages stay in the file for later writes, and a
+    // later reclaim can run both.
     let extent = read_extent(&conn, &db_path)?;
     let available_bytes = fs2::available_space(&index_dir).map_err(|source| Error::Io {
         path: index_dir.clone(),
         source,
     })?;
-    let vacuum = match vacuum_decision(extent.live_bytes(), available_bytes) {
-        VacuumOutcome::Vacuumed => {
-            sql(&conn, &db_path, "VACUUM")?;
-            VacuumOutcome::Vacuumed
-        }
-        skipped @ VacuumOutcome::SkippedForSpace { .. } => skipped,
-    };
+    let vacuum = rewrite_index(
+        &conn,
+        &db_path,
+        vacuum_decision(extent.live_bytes(), available_bytes),
+    )?;
     checkpoint_truncate(&conn, &db_path)?;
 
     Ok(ReclaimReport {
@@ -303,6 +299,32 @@ fn vacuum_decision(live_bytes: u64, available_bytes: u64) -> VacuumOutcome {
             required_bytes,
             available_bytes,
         },
+    }
+}
+
+/// Carry out `decision`. With [`VacuumOutcome::Vacuumed`]: FTS `optimize`
+/// (merges every FTS segment into one, which rewrites the whole FTS index
+/// through the write-ahead log once any index pass added a segment), then
+/// `VACUUM`. With [`VacuumOutcome::SkippedForSpace`]: runs neither and changes
+/// nothing. `optimize` rides on the space rule of `VACUUM`: it needs WAL space
+/// of the FTS index size, and the space of segments that `purge` marked
+/// deleted returns to the disk only through both. Returns `decision`.
+fn rewrite_index(
+    conn: &Connection,
+    db_path: &Path,
+    decision: VacuumOutcome,
+) -> Result<VacuumOutcome> {
+    match decision {
+        VacuumOutcome::Vacuumed => {
+            sql(
+                conn,
+                db_path,
+                "INSERT INTO events_fts(events_fts) VALUES('optimize')",
+            )?;
+            sql(conn, db_path, "VACUUM")?;
+            Ok(VacuumOutcome::Vacuumed)
+        }
+        skipped @ VacuumOutcome::SkippedForSpace { .. } => Ok(skipped),
     }
 }
 
@@ -578,5 +600,61 @@ mod tests {
     #[test]
     fn vacuum_runs_when_free_space_equals_the_requirement() {
         assert_eq!(vacuum_decision(1000, 2000), VacuumOutcome::Vacuumed);
+    }
+
+    /// A home whose FTS index has one segment per index pass: two passes.
+    fn home_with_two_fts_segments() -> (tempfile::TempDir, std::path::PathBuf) {
+        let (temp, home) = home_with_index();
+        for pass in 0..2 {
+            crate::ingest_hook_event(
+                &home,
+                Tool::Claude,
+                serde_json::json!({
+                    "session_id": "segments",
+                    "hook_event_name": "UserPromptSubmit",
+                    "message_id": format!("segments-{pass}"),
+                    "prompt": format!("segment marker pass {pass}")
+                }),
+            )
+            .unwrap();
+            crate::index_once(&home).unwrap();
+        }
+        assert!(fts_segment_count(&home) >= 2);
+        (temp, home)
+    }
+
+    fn fts_segment_count(home: &Path) -> i64 {
+        let conn = open_index(&home.join("index").join("harness.db")).unwrap();
+        conn.query_row(
+            "SELECT count(DISTINCT segid) FROM events_fts_idx",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn rewrite_skipped_for_space_leaves_the_fts_segments() {
+        let (_temp, home) = home_with_two_fts_segments();
+        let segments = fts_segment_count(&home);
+        let db_path = home.join("index").join("harness.db");
+        let conn = open_index(&db_path).unwrap();
+        let skipped = VacuumOutcome::SkippedForSpace {
+            required_bytes: 2,
+            available_bytes: 1,
+        };
+
+        assert_eq!(rewrite_index(&conn, &db_path, skipped).unwrap(), skipped);
+        assert_eq!(fts_segment_count(&home), segments);
+    }
+
+    #[test]
+    fn reclaim_with_space_merges_the_fts_index_into_one_segment() {
+        let (_temp, home) = home_with_two_fts_segments();
+
+        let report = reclaim_index(&home).unwrap();
+
+        assert_eq!(report.vacuum, VacuumOutcome::Vacuumed);
+        assert_eq!(fts_segment_count(&home), 1);
     }
 }
