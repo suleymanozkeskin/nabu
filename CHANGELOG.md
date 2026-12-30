@@ -28,6 +28,14 @@ in `docs/release-notes.md`.
   every frame twice, and capture hashes every raw line: sealing a 557 MB
   stream took 4.4 s and takes 1.7 s on an Apple silicon Mac.
 
+- `nabu reclaim` runs the FTS `optimize` command only together with `VACUUM`,
+  under its space rule (free space of twice the live database size), and
+  checks that rule before both. `optimize` merges every FTS segment into one,
+  so after any index pass it rewrites the whole FTS index through the
+  write-ahead log: on a 164 MiB FTS index, 1.8 s and 167 MiB of WAL after one
+  100-row pass. It ran on every reclaim before, also when `VACUUM` was skipped
+  for space.
+
 ## 0.1.18
 
 - `nabu reclaim` checks the free space for `VACUUM` last, against the live
