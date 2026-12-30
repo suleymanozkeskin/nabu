@@ -5,6 +5,8 @@ in `docs/release-notes.md`.
 
 ## Unreleased
 
+## 0.1.19
+
 - Opening the index reads the lowest and the highest event id from the two
   ends of the primary key (one subquery each). `SELECT MIN(id), MAX(id)`
   scanned the whole `dedupe_key` index on every open: every index pass,
