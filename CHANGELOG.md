@@ -5,6 +5,8 @@ in `docs/release-notes.md`.
 
 ## Unreleased
 
+## 0.1.20
+
 - An index pass resumes a raw stream that grew at its last indexed line. The
   checkpoint records where that line starts and its line number (`checkpoints`
   columns `last_line_start_offset` and `last_line_number`, schema generation
