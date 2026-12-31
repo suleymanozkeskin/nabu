@@ -5,6 +5,17 @@ in `docs/release-notes.md`.
 
 ## Unreleased
 
+- An index pass resumes a raw stream that grew at its last indexed line. The
+  checkpoint records where that line starts and its line number (`checkpoints`
+  columns `last_line_start_offset` and `last_line_number`, schema generation
+  4), and the pass reads only that line and the byte before it to confirm the
+  checkpoint. It read every line from the start of the stream up to the
+  checkpoint before, and for a sealed stream decompressed every frame: 5 new
+  events in a 92 MB sealed session took 0.958 billion instructions and 0.13 s,
+  and take 0.113 billion and 0.03 s; in a 557 MB session they took 4.3 billion.
+  A checkpoint without the position (written by 0.1.19 or before) makes the
+  next pass read from the start once and record it.
+
 ## 0.1.19
 
 - Opening the index reads the lowest and the highest event id from the two

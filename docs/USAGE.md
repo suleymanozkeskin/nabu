@@ -212,9 +212,15 @@ nabu index --watch --json-progress
 ```
 
 Indexing records derived checkpoints for canonical raw JSONL files. A repeated
-`index --once` skips unchanged raw files by source identity, size, and mtime;
-changed files are re-scanned from the top and remain idempotent through
-`dedupe_key`. Explicit `index --once` also runs a memory-folder sync before
+`index --once` skips unchanged raw files by source identity, size, and mtime.
+A raw file that grew resumes after its last indexed line: the checkpoint
+records where that line starts, its line number, and its hash, and the pass
+reads only that line and the byte before it to confirm them. A checkpoint
+without the line position (written before 0.1.20), or a line that no longer
+matches, makes the pass read the lines from the top up to the checkpoint
+offset instead. A file with another identity, a shorter file, or a line
+boundary that moved is indexed again from the top. Every re-read stays
+idempotent through `dedupe_key`. Explicit `index --once` also runs a memory-folder sync before
 scanning raw files; `index --watch` ticks do not (use `nabu memory sync` or a
 fresh `--once` to refresh captures).
 

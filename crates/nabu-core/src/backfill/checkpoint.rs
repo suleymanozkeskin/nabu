@@ -13,7 +13,51 @@ pub(crate) struct SourceCheckpoint {
     pub(crate) source_size: u64,
     pub(crate) source_mtime: Option<i64>,
     pub(crate) last_line_hash: Option<String>,
+    pub(crate) last_line: LastLinePosition,
     pub(crate) last_successful_import_timestamp: String,
+}
+
+/// Where the last line a checkpoint covers lies in its source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum LastLinePosition {
+    /// The line starts at byte `start_offset`, ends at the checkpoint's
+    /// `byte_offset`, and is line `line_number` (from 1) of the source. A raw
+    /// index pass resumes by reading only this line.
+    Recorded { start_offset: u64, line_number: u64 },
+    /// No position: a source-import checkpoint, or one written by a version
+    /// before 0.1.20. A raw index pass reads the source from its start up to
+    /// `byte_offset` to find the line.
+    NotRecorded,
+}
+
+/// The `checkpoints` columns `last_line_start_offset` and `last_line_number`
+/// as a [`LastLinePosition`]. A row with only one of them, or with a negative
+/// value or line 0, was not written by nabu; it reads as `NotRecorded`, so
+/// the pass falls back to reading the source from its start.
+fn last_line_position(start_offset: Option<i64>, line_number: Option<i64>) -> LastLinePosition {
+    let start_offset = start_offset.and_then(|value| u64::try_from(value).ok());
+    let line_number = line_number.and_then(|value| u64::try_from(value).ok());
+    match (start_offset, line_number) {
+        (Some(start_offset), Some(line_number)) if line_number > 0 => LastLinePosition::Recorded {
+            start_offset,
+            line_number,
+        },
+        _ => LastLinePosition::NotRecorded,
+    }
+}
+
+/// The two `checkpoints` columns of `position`: both NULL for `NotRecorded`.
+fn last_line_columns(position: LastLinePosition) -> (Option<i64>, Option<i64>) {
+    match position {
+        LastLinePosition::Recorded {
+            start_offset,
+            line_number,
+        } => (
+            Some(i64::try_from(start_offset).expect("a byte offset fits SQLite's INTEGER")),
+            Some(i64::try_from(line_number).expect("a line number fits SQLite's INTEGER")),
+        ),
+        LastLinePosition::NotRecorded => (None, None),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,7 +132,9 @@ pub(crate) fn load_checkpoint_from_conn(
            source_size,
            source_mtime,
            last_line_hash,
-           COALESCE(last_successful_import_timestamp, updated_at)
+           COALESCE(last_successful_import_timestamp, updated_at),
+           last_line_start_offset,
+           last_line_number
          FROM checkpoints
          WHERE source_tool = ?1 AND source_kind = ?2 AND source_path = ?3",
         (
@@ -109,6 +155,7 @@ pub(crate) fn load_checkpoint_from_conn(
                 source_size: row.get::<_, i64>(6)?.max(0) as u64,
                 source_mtime: row.get(7)?,
                 last_line_hash: row.get(8)?,
+                last_line: last_line_position(row.get(10)?, row.get(11)?),
                 last_successful_import_timestamp: row.get(9)?,
             })
         },
@@ -131,6 +178,7 @@ pub(crate) fn write_checkpoint_to_conn(
     db_path: &Path,
     checkpoint: &SourceCheckpoint,
 ) -> Result<()> {
+    let (last_line_start_offset, last_line_number) = last_line_columns(checkpoint.last_line);
     conn.execute(
         "INSERT INTO checkpoints(
            source_tool,
@@ -143,9 +191,11 @@ pub(crate) fn write_checkpoint_to_conn(
            source_mtime,
            last_line_hash,
            last_successful_import_timestamp,
-           updated_at
+           updated_at,
+           last_line_start_offset,
+           last_line_number
          )
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12)
          ON CONFLICT(source_tool, source_kind, source_path)
          DO UPDATE SET
            source_identity = excluded.source_identity,
@@ -155,7 +205,9 @@ pub(crate) fn write_checkpoint_to_conn(
            source_mtime = excluded.source_mtime,
            last_line_hash = excluded.last_line_hash,
            last_successful_import_timestamp = excluded.last_successful_import_timestamp,
-           updated_at = excluded.updated_at",
+           updated_at = excluded.updated_at,
+           last_line_start_offset = excluded.last_line_start_offset,
+           last_line_number = excluded.last_line_number",
         params![
             checkpoint.source_tool.as_str(),
             &checkpoint.source_kind,
@@ -167,6 +219,8 @@ pub(crate) fn write_checkpoint_to_conn(
             checkpoint.source_mtime,
             checkpoint.last_line_hash.as_deref(),
             &checkpoint.last_successful_import_timestamp,
+            last_line_start_offset,
+            last_line_number,
         ],
     )
     .map_err(|source| Error::Sqlite {
@@ -299,6 +353,7 @@ pub(crate) fn write_raw_index_checkpoint(
         source_size: source_meta.size,
         source_mtime: source_meta.mtime,
         last_line_hash: raw_report.last_line_hash,
+        last_line: raw_report.last_line,
         last_successful_import_timestamp: now,
     };
     write_checkpoint_to_conn(conn, db_path, &checkpoint)
@@ -379,7 +434,9 @@ pub(crate) fn checkpoints_under_root(
                source_size,
                source_mtime,
                last_line_hash,
-               COALESCE(last_successful_import_timestamp, updated_at)
+               COALESCE(last_successful_import_timestamp, updated_at),
+               last_line_start_offset,
+               last_line_number
              FROM checkpoints
              WHERE source_path = ?1 OR source_path LIKE ?2",
         )
@@ -401,6 +458,7 @@ pub(crate) fn checkpoints_under_root(
                 source_size: row.get::<_, i64>(6)?.max(0) as u64,
                 source_mtime: row.get(7)?,
                 last_line_hash: row.get(8)?,
+                last_line: last_line_position(row.get(10)?, row.get(11)?),
                 last_successful_import_timestamp: row.get(9)?,
             })
         })

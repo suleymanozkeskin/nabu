@@ -154,7 +154,7 @@ pub(crate) use backfill::{
     message_id_for_payload, normalize_date_or_duration, opencode_hook_session_id,
     opencode_server_events_from_payload, parse_ingest_file_source, raw_index_checkpoint_offset,
     session_id_from_source_path, source_file_metadata, write_raw_index_checkpoint,
-    SourceCheckpoint, SourceFileMetadata,
+    LastLinePosition, SourceCheckpoint, SourceFileMetadata,
 };
 #[cfg(test)]
 pub(crate) use backfill::{backfill_dry_run, backfill_since};

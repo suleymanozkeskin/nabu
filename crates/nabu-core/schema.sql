@@ -209,6 +209,8 @@ CREATE TABLE IF NOT EXISTS checkpoints (
   last_line_hash TEXT,
   last_successful_import_timestamp TEXT,
   updated_at TEXT NOT NULL,
+  last_line_start_offset INTEGER,
+  last_line_number INTEGER,
   UNIQUE (source_tool, source_kind, source_path)
 );
 
