@@ -143,8 +143,9 @@ const INIT_LOCK_POLL: Duration = Duration::from_millis(100);
 /// calls only read it. Raise it when a setup step is added that existing
 /// stores must run. Versions before 0.1.12 wrote 1; 2 is 0.1.12 and 0.1.13;
 /// 3 adds `batch_renders`, `batch_render_calls`, and
-/// `idx_events_tool_invocation` (`schema.sql`).
-pub(crate) const SCHEMA_GENERATION: i64 = 3;
+/// `idx_events_tool_invocation` (`schema.sql`); 4 adds the `checkpoints`
+/// columns `last_line_start_offset` and `last_line_number`.
+pub(crate) const SCHEMA_GENERATION: i64 = 4;
 
 /// Create or upgrade the schema of the database at `path`.
 ///
@@ -1267,6 +1268,8 @@ fn ensure_checkpoint_schema(conn: &Connection, path: &Path) -> Result<()> {
         ("source_size", "INTEGER NOT NULL DEFAULT 0"),
         ("source_mtime", "INTEGER"),
         ("last_successful_import_timestamp", "TEXT"),
+        ("last_line_start_offset", "INTEGER"),
+        ("last_line_number", "INTEGER"),
     ] {
         ensure_table_column(conn, path, "checkpoints", column, definition)?;
     }

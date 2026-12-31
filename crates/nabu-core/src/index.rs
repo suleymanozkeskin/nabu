@@ -9,15 +9,15 @@ use crate::{
     insert_vector_unit_rows, load_checkpoint_from_conn, message_text_for_document, open_index,
     resolved_payload_for_envelope, role_for, search_document_for_event, string_field, sync_memory,
     tool_invocation_id_for_payload, tool_status_for, write_raw_index_checkpoint, CanonicalType,
-    EmbeddingIndexProgress, Error, EventEnvelope, IndexOptions, IndexReport, Result,
-    SearchDocument, SourceCheckpoint, SourceFileMetadata, Tool,
+    EmbeddingIndexProgress, Error, EventEnvelope, IndexOptions, IndexReport, LastLinePosition,
+    Result, SearchDocument, SourceCheckpoint, SourceFileMetadata, Tool, MAX_INLINE_ENVELOPE_BYTES,
 };
 use fs2::FileExt;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fs::OpenOptions;
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::{batch_search_document, batch_tool_calls, record_batch_render, uncovered_batch_calls};
@@ -209,14 +209,41 @@ pub(crate) struct RawIndexFileReport {
     pub(crate) indexed_events: usize,
     pub(crate) bytes_read: u64,
     pub(crate) last_line_hash: Option<String>,
+    pub(crate) last_line: LastLinePosition,
     pub(crate) touched_sessions: HashSet<String>,
 }
 
-/// Where a tail-resumed pass begins: the byte offset to continue reading from
-/// and the 1-based line number of the last already-indexed line.
+/// The longest recorded last line a resume reads in place. Capture moves the
+/// payload of an envelope longer than `MAX_INLINE_ENVELOPE_BYTES` to a blob,
+/// and a raw line is one envelope plus its newline. A longer recorded line is
+/// found by reading from the start instead.
+const MAX_RECORDED_LINE_BYTES: u64 = MAX_INLINE_ENVELOPE_BYTES as u64 + 1;
+
+/// Where a tail-resumed pass begins: the end of the last indexed line, where
+/// reading continues, and where that line starts and which line it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ResumeAnchor {
     byte_offset: u64,
-    line_count: i64,
+    last_line_start: u64,
+    /// From 1.
+    last_line_number: u64,
+}
+
+/// A checkpoint's recorded last line: from `start_offset` to `end_offset`,
+/// line `line_number` (from 1) of the source.
+#[derive(Debug, Clone, Copy)]
+struct RecordedLine {
+    start_offset: u64,
+    end_offset: u64,
+    line_number: u64,
+}
+
+/// Whether a read filled its whole buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadOutcome {
+    Filled,
+    /// The source ended first.
+    SourceEnded,
 }
 
 /// Verify the checkpoint still describes the head of `reader`'s file and, if so,
@@ -227,9 +254,10 @@ struct ResumeAnchor {
 /// last-line-hash mismatch. Every `None` routes the caller to a full re-read, so
 /// the self-heal semantics (truncation/rotation/rewrite detection) are preserved.
 ///
-/// The head is read as raw lines only — no JSON parse, no DB writes — so the
-/// per-line indexing cost is paid on the tail alone rather than on every already
-/// indexed line, which is what removes the per-session quadratic blowup.
+/// With a recorded last line, only that line and the byte before it are read
+/// ([`anchor_at_recorded_line`]). Without one, or when it no longer matches,
+/// the head is read as raw lines from the start ([`anchor_by_reading_from_start`]):
+/// no JSON parse, no DB writes.
 fn resume_anchor_for_checkpoint(
     reader: &mut BufReader<RawStreamReader>,
     path: &Path,
@@ -248,41 +276,146 @@ fn resume_anchor_for_checkpoint(
     let Some(expected_hash) = checkpoint.last_line_hash.as_deref() else {
         return Ok(None);
     };
+    let recorded = match checkpoint.last_line {
+        LastLinePosition::Recorded {
+            start_offset,
+            line_number,
+        } => anchor_at_recorded_line(
+            reader,
+            path,
+            RecordedLine {
+                start_offset,
+                end_offset: checkpoint.byte_offset,
+                line_number,
+            },
+            expected_hash,
+        )?,
+        LastLinePosition::NotRecorded => None,
+    };
+    match recorded {
+        Some(anchor) => Ok(Some(anchor)),
+        None => anchor_by_reading_from_start(reader, path, checkpoint.byte_offset, expected_hash),
+    }
+}
 
+/// The anchor at `line`, read without the lines before it: the byte before
+/// the line (it must be a newline, unless the line starts the source), then
+/// the line. `None` when that byte is no newline, the source ends before
+/// `line.end_offset`, a newline comes before the line's last byte, a line
+/// without a final newline goes on past `line.end_offset`, the line is empty
+/// or longer than [`MAX_RECORDED_LINE_BYTES`], or its hash differs from
+/// `expected_hash`. Reads at most the line plus two bytes. On `Some`, the
+/// reader sits at `line.end_offset`.
+fn anchor_at_recorded_line<R: Read + Seek>(
+    reader: &mut R,
+    path: &Path,
+    line: RecordedLine,
+    expected_hash: &str,
+) -> Result<Option<ResumeAnchor>> {
+    let io_error = |source| Error::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let Some(length) = line
+        .end_offset
+        .checked_sub(line.start_offset)
+        .filter(|length| (1..=MAX_RECORDED_LINE_BYTES).contains(length))
+    else {
+        return Ok(None);
+    };
+    let mut byte = [0u8; 1];
+    match line.start_offset.checked_sub(1) {
+        Some(previous) => {
+            reader.seek(SeekFrom::Start(previous)).map_err(io_error)?;
+            let outcome = read_exact_or_end(reader, &mut byte).map_err(io_error)?;
+            if outcome == ReadOutcome::SourceEnded || byte[0] != b'\n' {
+                return Ok(None);
+            }
+        }
+        None => {
+            reader.seek(SeekFrom::Start(0)).map_err(io_error)?;
+        }
+    }
+    let mut bytes = vec![0u8; usize::try_from(length).expect("MAX_RECORDED_LINE_BYTES fits usize")];
+    if read_exact_or_end(reader, &mut bytes).map_err(io_error)? == ReadOutcome::SourceEnded {
+        return Ok(None);
+    }
+    let (last, body) = bytes.split_last().expect("the length is at least 1");
+    if body.contains(&b'\n') {
+        return Ok(None);
+    }
+    if *last != b'\n'
+        && read_exact_or_end(reader, &mut byte).map_err(io_error)? == ReadOutcome::Filled
+    {
+        return Ok(None);
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Ok(None);
+    };
+    match hash_line(text.trim_end()) == expected_hash {
+        true => Ok(Some(ResumeAnchor {
+            byte_offset: line.end_offset,
+            last_line_start: line.start_offset,
+            last_line_number: line.line_number,
+        })),
+        false => Ok(None),
+    }
+}
+
+fn read_exact_or_end(reader: &mut impl Read, buffer: &mut [u8]) -> std::io::Result<ReadOutcome> {
+    match reader.read_exact(buffer) {
+        Ok(()) => Ok(ReadOutcome::Filled),
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+            Ok(ReadOutcome::SourceEnded)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The anchor found by reading lines from the start of the source up to
+/// `end_offset`. `None` when the source ends before `end_offset`, a line
+/// crosses it, or the last line's hash differs from `expected_hash`. Reads
+/// every line before `end_offset`, at most the source size.
+fn anchor_by_reading_from_start(
+    reader: &mut BufReader<RawStreamReader>,
+    path: &Path,
+    end_offset: u64,
+    expected_hash: &str,
+) -> Result<Option<ResumeAnchor>> {
+    let io_error = |source| Error::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    reader.seek(SeekFrom::Start(0)).map_err(io_error)?;
     let mut line = String::new();
     let mut offset = 0u64;
-    let mut line_count = 0i64;
-    let anchor_line;
+    let mut line_count = 0u64;
     loop {
         line.clear();
-        let bytes = reader.read_line(&mut line).map_err(|source| Error::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        let bytes = reader.read_line(&mut line).map_err(io_error)?;
         if bytes == 0 {
             // EOF before the checkpoint offset: the head shrank. Re-read fully.
             return Ok(None);
         }
+        let line_start = offset;
         offset += bytes as u64;
         line_count += 1;
-        match offset.cmp(&checkpoint.byte_offset) {
+        match offset.cmp(&end_offset) {
             std::cmp::Ordering::Less => continue,
             std::cmp::Ordering::Equal => {
-                anchor_line = std::mem::take(&mut line);
-                break;
+                return Ok(
+                    (hash_line(line.trim_end()) == expected_hash).then_some(ResumeAnchor {
+                        byte_offset: end_offset,
+                        last_line_start: line_start,
+                        last_line_number: line_count,
+                    }),
+                );
             }
             // A line boundary no longer falls on the checkpoint offset: the head
             // content diverged from what was indexed. Re-read fully (self-heal).
             std::cmp::Ordering::Greater => return Ok(None),
         }
     }
-    if hash_line(anchor_line.trim_end()) != expected_hash {
-        return Ok(None);
-    }
-    Ok(Some(ResumeAnchor {
-        byte_offset: checkpoint.byte_offset,
-        line_count,
-    }))
 }
 
 fn index_raw_file(
@@ -301,14 +434,18 @@ fn index_raw_file(
         None => None,
     };
     // On resume the reader already sits at the anchor offset and the report
-    // must carry the checkpoint's last-line hash forward when the tail is empty.
-    // On a full read (no anchor) the verify probe may have advanced the reader,
-    // so rewind to the start before re-reading.
-    let (mut raw_line, mut raw_offset, mut last_hash) = match &anchor {
+    // must carry the checkpoint's last-line hash and position forward when the
+    // tail is empty. On a full read (no anchor) the verify probe may have
+    // advanced the reader, so rewind to the start before re-reading.
+    let (mut raw_line, mut raw_offset, mut last_hash, mut last_line) = match &anchor {
         Some(anchor) => (
-            anchor.line_count,
+            i64::try_from(anchor.last_line_number).expect("a line number fits i64"),
             anchor.byte_offset,
             checkpoint.and_then(|checkpoint| checkpoint.last_line_hash.clone()),
+            LastLinePosition::Recorded {
+                start_offset: anchor.last_line_start,
+                line_number: anchor.last_line_number,
+            },
         ),
         None => {
             reader
@@ -317,7 +454,7 @@ fn index_raw_file(
                     path: path.to_path_buf(),
                     source,
                 })?;
-            (0i64, 0u64, None)
+            (0i64, 0u64, None, LastLinePosition::NotRecorded)
         }
     };
     let mut line = String::new();
@@ -335,6 +472,10 @@ fn index_raw_file(
         }
         raw_line += 1;
         last_hash = Some(hash_line(line.trim_end()));
+        last_line = LastLinePosition::Recorded {
+            start_offset: raw_offset,
+            line_number: u64::try_from(raw_line).expect("raw_line counts up from 0"),
+        };
         let parsed: EventEnvelope = serde_json::from_str(line.trim_end())?;
         parsed.validate()?;
         if parsed.tool != tool {
@@ -356,6 +497,7 @@ fn index_raw_file(
         indexed_events: indexed,
         bytes_read: raw_offset,
         last_line_hash: last_hash,
+        last_line,
         touched_sessions,
     })
 }
@@ -821,4 +963,256 @@ fn insert_event_file_rows(
         })?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod resume_tests {
+    use super::*;
+    use crate::{canonical_raw_path, index_once, ingest_hook_event, lock_raw_file};
+    use std::io::Cursor;
+    use tempfile::tempdir;
+
+    /// A reader that counts the bytes it returns.
+    struct CountingReader {
+        inner: Cursor<Vec<u8>>,
+        bytes_read: usize,
+    }
+
+    impl CountingReader {
+        fn new(source: &str) -> Self {
+            Self {
+                inner: Cursor::new(source.as_bytes().to_vec()),
+                bytes_read: 0,
+            }
+        }
+    }
+
+    impl Read for CountingReader {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let count = self.inner.read(buffer)?;
+            self.bytes_read += count;
+            Ok(count)
+        }
+    }
+
+    impl Seek for CountingReader {
+        fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(position)
+        }
+    }
+
+    fn anchor_at(
+        source: &str,
+        start_offset: u64,
+        end_offset: u64,
+        hashed_line: &str,
+    ) -> (Option<ResumeAnchor>, usize) {
+        let mut reader = CountingReader::new(source);
+        let anchor = anchor_at_recorded_line(
+            &mut reader,
+            Path::new("raw.jsonl"),
+            RecordedLine {
+                start_offset,
+                end_offset,
+                line_number: 3,
+            },
+            &hash_line(hashed_line),
+        )
+        .unwrap();
+        (anchor, reader.bytes_read)
+    }
+
+    #[test]
+    fn recorded_line_resumes_after_reading_only_that_line() {
+        let source = "a\nbb\nccc\n";
+        let mut reader = CountingReader::new(source);
+        let line = RecordedLine {
+            start_offset: 5,
+            end_offset: 9,
+            line_number: 3,
+        };
+        let anchor =
+            anchor_at_recorded_line(&mut reader, Path::new("raw.jsonl"), line, &hash_line("ccc"))
+                .unwrap();
+        assert_eq!(
+            anchor,
+            Some(ResumeAnchor {
+                byte_offset: 9,
+                last_line_start: 5,
+                last_line_number: 3,
+            })
+        );
+        // The newline before the line, then the line: nothing before it.
+        assert_eq!(reader.bytes_read, 1 + 4);
+        assert_eq!(reader.inner.position(), 9);
+    }
+
+    #[test]
+    fn recorded_line_at_the_source_start_reads_no_byte_before_it() {
+        assert_eq!(anchor_at("a\nbb\n", 0, 2, "a").1, 2);
+    }
+
+    #[test]
+    fn recorded_line_without_a_newline_before_it_fails() {
+        assert_eq!(anchor_at("a\nbb\nccc\n", 6, 9, "cc").0, None);
+    }
+
+    #[test]
+    fn recorded_line_that_holds_a_newline_fails() {
+        // A stale start: the bytes span two lines.
+        assert_eq!(anchor_at("a\nbb\nccc\n", 2, 9, "ccc").0, None);
+    }
+
+    #[test]
+    fn recorded_line_past_the_source_end_fails() {
+        assert_eq!(anchor_at("a\nbb\n", 2, 9, "bb").0, None);
+    }
+
+    #[test]
+    fn recorded_line_with_another_hash_fails() {
+        assert_eq!(anchor_at("a\nbb\nccc\n", 5, 9, "ddd").0, None);
+    }
+
+    #[test]
+    fn recorded_last_line_without_a_newline_resumes_while_the_source_ends_there() {
+        let (anchor, _) = anchor_at("a\nbb", 2, 4, "bb");
+        assert_eq!(anchor.map(|anchor| anchor.byte_offset), Some(4));
+    }
+
+    #[test]
+    fn recorded_last_line_without_a_newline_that_goes_on_fails() {
+        assert_eq!(anchor_at("a\nbbb\n", 2, 4, "bb").0, None);
+    }
+
+    #[test]
+    fn empty_or_oversized_recorded_line_fails_without_reading() {
+        assert_eq!(anchor_at("a\nbb\n", 2, 2, "").1, 0);
+        let (anchor, bytes_read) = anchor_at("a\nbb\n", 0, MAX_RECORDED_LINE_BYTES + 1, "a");
+        assert_eq!((anchor, bytes_read), (None, 0));
+    }
+
+    fn ingest_prompts(home: &Path, first: usize, count: usize) {
+        for number in first..first + count {
+            ingest_hook_event(
+                home,
+                Tool::Claude,
+                serde_json::json!({
+                    "session_id": "resume-session",
+                    "hook_event_name": "UserPromptSubmit",
+                    "message_id": format!("resume-message-{number:03}"),
+                    "prompt": format!("resume prompt number {number} with some text to fill a frame")
+                }),
+            )
+            .unwrap();
+        }
+    }
+
+    fn event_positions(home: &Path) -> Vec<(String, i64, Option<i64>)> {
+        let conn = open_index(&home.join("index").join("harness.db")).unwrap();
+        let mut statement = conn
+            .prepare("SELECT dedupe_key, raw_line, raw_offset FROM events ORDER BY dedupe_key")
+            .unwrap();
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect()
+    }
+
+    fn recorded_last_line(home: &Path) -> LastLinePosition {
+        let path = canonical_raw_path(home, Tool::Claude, "resume-session");
+        let db_path = home.join("index").join("harness.db");
+        let conn = open_index(&db_path).unwrap();
+        load_checkpoint_from_conn(&conn, &db_path, Tool::Claude, "raw_jsonl", &path)
+            .unwrap()
+            .unwrap()
+            .last_line
+    }
+
+    /// The event positions a full read of a copy of `home`'s raw files gives.
+    fn positions_of_a_full_read(home: &Path) -> Vec<(String, i64, Option<i64>)> {
+        let fresh = tempdir().unwrap();
+        let fresh_home = fresh.path().join("home");
+        init_home(&fresh_home).unwrap();
+        let raw = home.join("raw").join("claude");
+        let fresh_raw = fresh_home.join("raw").join("claude");
+        std::fs::create_dir_all(&fresh_raw).unwrap();
+        for entry in std::fs::read_dir(&raw).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(entry.path(), fresh_raw.join(entry.file_name())).unwrap();
+        }
+        index_once(&fresh_home).unwrap();
+        event_positions(&fresh_home)
+    }
+
+    #[test]
+    fn resumed_pass_numbers_lines_like_a_full_read() {
+        let temp = tempdir().unwrap();
+        let home = temp.path().join("home");
+        init_home(&home).unwrap();
+        ingest_prompts(&home, 0, 3);
+        index_once(&home).unwrap();
+        let raw = std::fs::read(canonical_raw_path(&home, Tool::Claude, "resume-session")).unwrap();
+        let last_line_start = raw[..raw.len() - 1]
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .unwrap()
+            + 1;
+        assert_eq!(
+            recorded_last_line(&home),
+            LastLinePosition::Recorded {
+                start_offset: last_line_start as u64,
+                line_number: 3,
+            }
+        );
+        ingest_prompts(&home, 3, 2);
+        index_once(&home).unwrap();
+
+        assert_eq!(event_positions(&home).len(), 5);
+        assert_eq!(event_positions(&home), positions_of_a_full_read(&home));
+    }
+
+    #[test]
+    fn resumed_pass_on_a_sealed_stream_numbers_lines_like_a_full_read() {
+        let temp = tempdir().unwrap();
+        let home = temp.path().join("home");
+        init_home(&home).unwrap();
+        ingest_prompts(&home, 0, 6);
+        let path = canonical_raw_path(&home, Tool::Claude, "resume-session");
+        {
+            let _lock = lock_raw_file(&path).unwrap();
+            crate::raw_stream::seal_raw_stream_with_target(&path, 256).unwrap();
+        }
+        index_once(&home).unwrap();
+        ingest_prompts(&home, 6, 3);
+        index_once(&home).unwrap();
+
+        assert_eq!(event_positions(&home).len(), 9);
+        assert_eq!(event_positions(&home), positions_of_a_full_read(&home));
+    }
+
+    #[test]
+    fn checkpoint_without_a_position_resumes_from_the_start_and_records_it() {
+        let temp = tempdir().unwrap();
+        let home = temp.path().join("home");
+        init_home(&home).unwrap();
+        ingest_prompts(&home, 0, 3);
+        index_once(&home).unwrap();
+        // A checkpoint as versions before 0.1.20 wrote it.
+        open_index(&home.join("index").join("harness.db"))
+            .unwrap()
+            .execute_batch(
+                "UPDATE checkpoints SET last_line_start_offset = NULL, last_line_number = NULL",
+            )
+            .unwrap();
+        assert_eq!(recorded_last_line(&home), LastLinePosition::NotRecorded);
+        ingest_prompts(&home, 3, 1);
+        index_once(&home).unwrap();
+
+        assert!(matches!(
+            recorded_last_line(&home),
+            LastLinePosition::Recorded { line_number: 4, .. }
+        ));
+        assert_eq!(event_positions(&home), positions_of_a_full_read(&home));
+    }
 }

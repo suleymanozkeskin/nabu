@@ -499,6 +499,7 @@ fn backfill_source_file(
             source_size: source_len,
             source_mtime: source_meta.mtime,
             last_line_hash: last_line_hash(source_path)?,
+            last_line: LastLinePosition::NotRecorded,
             last_successful_import_timestamp: now,
         };
         write_checkpoint(home, &checkpoint)?;
@@ -535,6 +536,7 @@ fn backfill_source_file(
         source_size: source_len,
         source_mtime: source_meta.mtime,
         last_line_hash: checkpoint_line_hash,
+        last_line: LastLinePosition::NotRecorded,
         last_successful_import_timestamp: now,
     };
     write_checkpoint(home, &checkpoint)?;
